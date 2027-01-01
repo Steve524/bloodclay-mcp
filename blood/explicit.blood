@@ -1,0 +1,477 @@
+// SPDX-FileCopyrightText: 2026 Blender Authors
+//
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// Blocks that start with `..`: directives, links, footnotes, substitutions and comments.
+
+namespace blmcp.rst
+
+// The first three lists are `_register_stubs` in `rst_parse_docs.py`.
+
+/// Kept whole: the signature is the documentation.
+const KEPT: [str; 13] = [
+    "attribute", "class", "classmethod", "currentmodule", "data", "decorator", "exception", "function", "method",
+    "module", "property", "staticmethod", "literalinclude",
+]
+/// Only the text inside is kept.
+const BODIES: [str; 16] = [
+    "admonition", "attention", "caution", "code-block", "danger", "deprecated", "error", "hint", "important", "note",
+    "reference", "seealso", "tip", "versionadded", "versionchanged", "warning",
+]
+/// Left out.
+const DROPPED: [str; 19] = [
+    "autoclass", "automodule", "autosummary", "contents", "glossary", "highlight", "hlist", "include", "index", "only",
+    "parsed-literal", "peertube", "raw", "sectionauthor", "toctree", "todo", "todolist", "vimeo", "youtube",
+]
+const INCLUDE_OPTIONS: [str; 20] = [
+    "lines", "language", "dedent", "start-after", "end-before", "start-at", "end-at", "emphasize-lines", "lineno-start",
+    "lineno-match", "linenos", "tab-width", "encoding", "pyobject", "prepend", "append", "caption", "class", "name",
+    "force",
+]
+const FLAGS: [str; 6] = ["lineno-match", "linenos", "force", "trim", "ltrim", "rtrim"]
+const IMAGE_OPTIONS: [str; 12] = [
+    "alt", "height", "width", "scale", "align", "target", "loading", "class", "name", "figwidth", "figclass", "figname",
+]
+const LIST_TABLE_OPTIONS: [str; 7] = ["header-rows", "stub-columns", "width", "widths", "class", "name", "align"]
+const TABLE_OPTIONS: [str; 5] = ["class", "name", "align", "width", "widths"]
+const CODE_OPTIONS: [str; 3] = ["class", "name", "number-lines"]
+const COMMON_OPTIONS: [str; 2] = ["class", "name"]
+const NAME_OPTION: [str; 1] = ["name"]
+const TRIM_OPTIONS: [str; 3] = ["trim", "ltrim", "rtrim"]
+
+priv fn has(list: [str], name: str) -> bool {
+    for x in list { if x == name { return true } }
+    false
+}
+
+/// Reads the block at `i`. Answers the line after it, and whether an empty line ends it.
+priv fn explicit(s: Source, lines: [Line], i: u64, mut t: Tree) -> (u64, bool) {
+    let w = view_of(s, lines[i])
+    if w.starts_with("__") { return link_target(s, lines, i, gap(w, 2) ?? 2, true, mut t) ?? (i + 1, true) }
+    let start = gap(w, 2) ?? 2
+    let problem = ""
+    // docutils has read a broken link or substitution to its end before it sees that it is one. What is left is a comment.
+    let from = i
+    if start > 2 && start < w.len() {
+        let c = w.byte(start)
+        if c == '[' && footnote_label(w, start + 1) is .Some(e) && gap(w, e + 1) is .Some(end) {
+            return footnote(s, lines, i, w[start + 1..e], end, mut t)
+        }
+        if c == '_' && start + 1 < w.len() && w.byte(start + 1) != ' ' {
+            if link_target(s, lines, i, start + 1, false, mut t) is .Some(r) { return r }
+            problem = "malformed hyperlink target."
+            from = cut(s, lines, i, CutOptions { first: .Some(start), until_blank: true }).next - 1
+        } else if c == '|' && start + 1 < w.len() && w.byte(start + 1) != ' ' {
+            if substitution(s, lines, i, start + 1, mut t) is .Some(r) { return r }
+            problem = "malformed substitution definition."
+            from = cut(s, lines, i, CutOptions { first: .Some(start) }).next - 1
+        } else {
+            let e = name_end(w, start)
+            if e > start {
+                let colons = if e < w.len() && w.byte(e) == ' ' { e + 1 } else { e }
+                if w.matches_at(colons, "::") && gap(w, colons + 2) is .Some(end) {
+                    let (node, next, blank) = directive(s, lines, i, w[start..e], end)
+                    add_all(mut t, node)
+                    return (next, blank)
+                }
+            }
+        }
+    }
+    let r = comment(s, lines, from, start, mut t)
+    if problem.len() > 0 { add(mut t, Node.message(s.path, lines[r.0 - 1].n, .Warning, problem)) }
+    r
+}
+
+priv fn comment(s: Source, lines: [Line], i: u64, end: u64, mut t: Tree) -> (u64, bool) {
+    if lines[i].a + end >= lines[i].b && (i + 1 >= lines.len() || empty(lines[i + 1])) {
+        add(mut t, Node.leaf(.Comment, "", ""))
+        return (i + 1, true)
+    }
+    let c = cut(s, lines, i, CutOptions { first: .Some(end) })
+    trim_bottom(mut c.lines)
+    let text = joined(s, c.lines)
+    add(mut t, Node.leaf(.Comment, text.clone(), text))
+    (c.next, c.blank)
+}
+
+priv fn footnote(s: Source, lines: [Line], i: u64, label: str, end: u64, mut t: Tree) -> (u64, bool) {
+    let c = cut(s, lines, i, CutOptions { first: .Some(end) })
+    let auto = label.starts_with("#") || label == "*"
+    let kids: Vec<Node> = if auto { [] } else { [Node.leaf(.Leaf, "", blmcp.chars.own(label))] }
+    kids.append_move(blocks(s, c.lines, false))
+    if c.lines.len() == 0 {
+        let what = if auto || std.text.is_ascii_digit(label.byte(0)) { "Footnote" } else { "Citation" }
+        kids.push(Node.message(s.path, lines[i].n, .Warning, "$what content expected."))
+    }
+    add(mut t, Node.group(joined(s, c.lines), kids))
+    (c.next, c.blank)
+}
+
+/// The end of the name in `name: link`, or `None`.
+priv fn is_target_name(w: str) -> bool {
+    let quoted = w.starts_with("`")
+    for i in 0..w.len() {
+        if w.byte(i) != ':' || !(i + 1 == w.len() || w.byte(i + 1) == ' ') { continue }
+        let e = if i > 0 && w.byte(i - 1) == ' ' { i - 1 } else { i }
+        if e == 0 { continue }
+        let c = w.byte(e - 1)
+        let free = e < 2 || w.byte(e - 2) != 0
+        if c == ' ' || c == 0 || (c == ':' && free) { continue }
+        if quoted {
+            if e < 3 || c != '`' || w.byte(e - 2) == ' ' || w.byte(e - 2) == 0 || w.byte(1) == ' ' || w.byte(1) == '`' { continue }
+        } else if w.byte(0) == '_' && e > 1 { continue }
+        return true
+    }
+    false
+}
+
+priv fn link_target(s: Source, lines: [Line], i: u64, end: u64, anonymous: bool, mut t: Tree) -> Option<(u64, bool)> {
+    let c = cut(s, lines, i, CutOptions { first: .Some(end), until_blank: true, keep_indent: !anonymous })
+    let raw: str = view_of(s, lines[i])[..end].clone()
+    raw.push(joined(s, c.lines))
+    if !anonymous {
+        let name = ""
+        let good = false
+        for l in c.lines {
+            name.push(escape(view_of(s, l)))
+            if is_target_name(name) { good = true; break }
+        }
+        if !good { return .None }
+    }
+    add(mut t, Node.leaf(.Target, raw, ""))
+    .Some((c.next, c.blank))
+}
+
+priv fn substitution(s: Source, lines: [Line], i: u64, end: u64, mut t: Tree) -> Option<(u64, bool)> {
+    let c = cut(s, lines, i, CutOptions { first: .Some(end), keep_indent: true })
+    let w = view_of(s, lines[i])
+    let raw: str = w[..end].clone()
+    raw.push(joined(s, c.lines))
+    if c.lines.len() == 0 { return .None }
+    // The name is on one line in practice. docutils also joins lines to find its end.
+    let at = end
+    let rest: u64 = 0
+    while (try w.find_from("|", at)).ok() is .Some(bar) {
+        if bar > end && w.byte(bar - 1) != ' ' && w.byte(bar - 1) != '\\' && gap(w, bar + 1) is .Some(e) { rest = e; break }
+        at = bar + 1
+    }
+    if rest == 0 { return .None }
+    let name = w[end..w.find_from("|", at) ?? end]
+    let inner = cut(s, lines, i, CutOptions { first: .Some(rest) })
+    trim_bottom(mut inner.lines)
+    if inner.lines.len() == 0 {
+        add(mut t, Node.complaint(s.path, lines[i].n, .Warning, "Substitution definition \"$name\" missing contents.", raw))
+        return .Some((c.next, c.blank))
+    }
+    let text = ""
+    let first = view_of(s, inner.lines[0])
+    let e = name_end(first, 0)
+    if e > 0 && first.matches_at(e, "::") {
+        let kind = std.text.ascii_lower_str(blmcp.chars.own(first[..e]))
+        let body = inner.lines.clone()
+        body[0].a = std.num.min(body[0].a + (gap(first, e + 2) ?? first.len()), body[0].b)
+        if kind == "replace" {
+            let notes: Vec<Node> = []
+            let paragraphs: u64 = 0
+            for n in blocks(s, body, false) {
+                if n.kind == .Paragraph { paragraphs += 1; text = n.text.clone() } else if n.kind != .Message { paragraphs += 2 }
+            }
+            if paragraphs > 1 { notes.push(Node.message(s.path, lines[i].n, .Error, "Error in \"replace\" directive: may contain a single paragraph only.")) }
+            if paragraphs != 1 {
+                notes.push(Node.complaint(s.path, lines[i].n, .Warning, "Substitution definition \"$name\" empty or invalid.", raw))
+                add_all(mut t, notes)
+                return .Some((c.next, c.blank))
+            }
+        } else if kind == "unicode" {
+            for code in blmcp.chars.words(view_of(s, body[0])) {
+                if code == ".." { break }
+                text.push(unicode_text(code))
+            }
+        } else {
+            let (nodes, _, _) = directive(s, inner.lines, 0, kind, gap(first, e + 2) ?? first.len())
+            for n in nodes { text.push(n.visible()) }
+        }
+    }
+    add(mut t, Node.leaf(.Leaf, raw, text))
+    .Some((c.next, c.blank))
+}
+
+priv fn unicode_text(code: str) -> str {
+    for prefix in ["0x", "0X", "x", "\\x", "U+", "u+", "\\u", "u"] {
+        if code.starts_with(prefix) && code.len() > prefix.len() {
+            let n: u32 = 0
+            let good = code.len() - prefix.len() <= 6
+            for i in prefix.len()..code.len() {
+                let c = std.text.ascii_lower(code.byte(i))
+                if !std.text.is_ascii_hexdigit(c) || !good { good = false; break }
+                n = n * 16 + (if c >= 'a' { c - 'a' + 10 } else { c - '0' }).to_u32()
+            }
+            if good && std.text.Char.check(n).is_some() { return std.text.from_scalar(n) }
+        }
+    }
+    blmcp.chars.own(code)
+}
+
+// Directives.
+
+struct Parts {
+    /// The lines with arguments.
+    arguments: Vec<Line>
+    /// In the order of the file. A flag has no value.
+    options: Vec<(str, Option<str>)>
+    content: Vec<Line>
+    problem: str
+}
+
+priv fn option(p: Parts, name: str) -> Option<str> {
+    for (k, v) in p.options { if k == name { return v.clone() } }
+    .None
+}
+
+/// Like `parse_directive_block`. Without `known` options, lines that look like options are arguments.
+priv fn parts(s: Source, all: Vec<Line>, arguments: bool, known: [str]) -> Parts {
+    let p = Parts { arguments: [], options: [], content: [], problem: "" }
+    let v = all.view_of()
+    if !arguments && known.len() == 0 {
+        p.content = all.clone()
+        trim_top(mut p.content)
+        return p
+    }
+    let end: u64 = 0
+    while end < v.len() && !empty(v[end]) { end += 1 }
+    let first = end
+    if known.len() > 0 {
+        first = 0
+        while first < end && field_end(view_of(s, v[first])).is_none() { first += 1 }
+    }
+    let at = first
+    while at < end {
+        let w = view_of(s, v[at])
+        let .Some(e) = field_end(w) else { p.problem = "invalid option block"; return p }
+        let colon = e - 1
+        while w.byte(colon) != ':' { colon -= 1 }
+        let name = std.text.lower(w[1..colon])
+        let c = cut(s, v[..end], at, CutOptions { first: .Some(e) })
+        if !has(known, name) { p.problem = "unknown option: \"$name\""; return p }
+        for (k, _) in p.options { if k == name { p.problem = "invalid option data: duplicate option \"$name\""; return p } }
+        let value = joined(s, c.lines)
+        p.options.push((name, if has(FLAGS, name) { .None } else { .Some(value) }))
+        at = c.next
+    }
+    let rest = std.num.min(end + 1, v.len())
+    if arguments || first == 0 {
+        p.arguments = v[..first].to_vec()
+        p.content = v[rest..].to_vec()
+    } else {
+        // It takes no arguments, so this is content.
+        p.content = v[..first].to_vec()
+        p.content.append_copy(v[end..].to_vec())
+    }
+    trim_top(mut p.content)
+    p
+}
+
+priv fn directive(s: Source, lines: [Line], i: u64, name: str, end: u64) -> (Vec<Node>, u64, bool) {
+    let low = std.text.ascii_lower_str(name)
+    let c = cut(s, lines, i, CutOptions { first: .Some(end), keep_top: true })
+    let blank = c.blank || c.next >= lines.len() || empty(lines[c.next])
+    let body = c.lines.clone()
+    // After an empty first line, the next one has the arguments. If that is empty too, there are none.
+    if body.len() > 0 && empty(body[0]) { body = body.view_of()[1..].to_vec() }
+    trim_bottom(mut body)
+    if has(DROPPED, low) { return ([], c.next, blank) }
+    if has(BODIES, low) {
+        trim_top(mut body)
+        let text = joined(s, body)
+        return ([Node.leaf(.Leaf, text.clone(), text)], c.next, blank)
+    }
+    let n = lines[i].n
+    let raw = joined(s, lines[i..c.next])
+    if has(KEPT, low) {
+        let include = low == "literalinclude"
+        let p = parts(s, body, true, INCLUDE_OPTIONS[..if include { INCLUDE_OPTIONS.len() } else { 0u64 }])
+        if p.problem.len() > 0 { return (refused(s, n, name, p.problem, raw), c.next, blank) }
+        let words = blmcp.chars.words(joined(s, p.arguments))
+        let signature = if words.len() > 0 { ".. $name:: ${std.text.join(words, " ")}" } else { ".. $name::" }
+        p.options.sort_by { a, b => std.text.cmp(a.0, b.0) }
+        for (k, v) in p.options {
+            signature.push("\n   :$k:")
+            if v is .Some(x) { signature.push(" $x") }
+        }
+        let kids: Vec<Node> = [Node.leaf(.Signature, signature.clone(), signature)]
+        kids.append_move(blocks(s, p.content, false))
+        return ([Node { kind: .Definition, raw: "", text: blmcp.chars.own(name), kids }], c.next, blank)
+    }
+    let out: Vec<Node> = match low {
+        "figure" | "image" => image(s, body, n, name, low == "figure", raw),
+        "rubric" => {
+            let p = parts(s, body, true, COMMON_OPTIONS)
+            let text = joined(s, p.arguments)
+            if p.problem.len() > 0 { refused(s, n, name, p.problem, raw) }
+            else if text.len() == 0 { refused(s, n, name, "1 argument(s) required, 0 supplied", raw) }
+            else if p.content.len() > 0 { refused(s, n, name, "no content permitted", raw) }
+            else {
+                let notes: Vec<Node> = []
+                let shown = inline_text(s.path, n, text, mut notes)
+                let nodes: Vec<Node> = [Node.leaf(.Leaf, text, shown)]
+                nodes.append_move(notes)
+                nodes
+            }
+        }
+        "list-table" => list_table(s, body, n, name, raw),
+        "table" => {
+            let p = parts(s, body, true, TABLE_OPTIONS)
+            let nodes = blocks(s, p.content, false)
+            if p.problem.len() > 0 { refused(s, n, name, p.problem, raw) }
+            else if nodes.len() != 1 || nodes[0].kind != .Table {
+                [Node.complaint(s.path, n, .Error, "Error parsing content block for the \"$name\" directive: exactly one table expected.", raw)]
+            } else { titled(s, n, p, nodes) }
+        }
+        "code" | "sourcecode" => {
+            let p = parts(s, body, true, CODE_OPTIONS)
+            let text = joined(s, p.content)
+            if p.problem.len() > 0 { refused(s, n, name, p.problem, raw) }
+            else if text.len() == 0 { no_content(s, n, name, raw) }
+            else { [Node.leaf(.Leaf, text.clone(), text)] }
+        }
+        "math" => {
+            let p = parts(s, body, false, COMMON_OPTIONS)
+            let text = joined(s, p.content)
+            if p.problem.len() > 0 { refused(s, n, name, p.problem, raw) }
+            else if text.len() == 0 { no_content(s, n, name, raw) }
+            else {
+                let nodes: Vec<Node> = []
+                for part in text.split("\n\n") { if part.len() > 0 { nodes.push(Node.leaf(.Leaf, raw.clone(), part.clone())) } }
+                nodes
+            }
+        }
+        // docutils has more of these. No bundled file uses them, so they only keep their content.
+        "container" | "compound" | "topic" | "sidebar" | "epigraph" | "highlights" | "pull-quote" | "line-block"
+        | "csv-table" | "class" | "rst-class" => {
+            let p = parts(s, body, true, NAME_OPTION)
+            let text = joined(s, p.content)
+            if p.problem.len() > 0 { refused(s, n, name, p.problem, raw) }
+            else if text.len() == 0 { no_content(s, n, name, raw) }
+            else { [Node.group(text, blocks(s, p.content, false))] }
+        }
+        "replace" | "unicode" | "date" => [Node.complaint(s.path, n, .Error, "Invalid context: the \"$name\" directive can only be used within a substitution definition.", raw)],
+        "meta" | "title" | "sectnum" | "header" | "footer" | "role" | "default-role" | "target-notes" => [],
+        _ => {
+            let all = cut(s, lines, i, CutOptions { first: .Some(0), keep_indent: true })
+            let why = "No directive entry for \"$name\" in module \"docutils.parsers.rst.languages.en\".\nTrying \"$name\" as canonical directive name."
+            return ([
+                Node.message(s.path, n, .Info, why),
+                Node.complaint(s.path, n, .Error, "Unknown directive type \"$name\".", joined(s, all.lines)),
+            ], all.next, all.blank)
+        }
+    }
+    (out, c.next, blank)
+}
+
+priv fn refused(s: Source, n: u64, name: str, why: str, raw: str) -> Vec<Node> {
+    [Node.complaint(s.path, n, .Error, "Error in \"$name\" directive:\n$why.", raw)]
+}
+
+priv fn no_content(s: Source, n: u64, name: str, raw: str) -> Vec<Node> {
+    [Node.complaint(s.path, n, .Error, "Content block expected for the \"$name\" directive; none found.", raw)]
+}
+
+priv fn image(s: Source, body: Vec<Line>, n: u64, name: str, figure: bool, raw: str) -> Vec<Node> {
+    let p = parts(s, body, true, IMAGE_OPTIONS[..if figure { 12u64 } else { 9u64 }])
+    if p.problem.len() > 0 { return refused(s, n, name, p.problem, raw) }
+    if p.arguments.len() == 0 { return refused(s, n, name, "1 argument(s) required, 0 supplied", raw) }
+    let alt = option(p, "alt") ?? ""
+    let linked = option(p, "target").is_some()
+    let picture = Node.leaf(.Leaf, if linked { "" } else { raw.clone() }, alt)
+    if !figure {
+        return if p.content.len() > 0 { refused(s, n, name, "no content permitted", raw) } else { [picture] }
+    }
+    let kids: Vec<Node> = [picture]
+    let legend: Vec<Node> = []
+    let problem = false
+    let done = false
+    for node in move blocks(s, p.content, false) {
+        if done { legend.push(node); continue }
+        match node.kind {
+            .Target => kids.push(node),
+            .Paragraph => { kids.push(node); done = true }
+            .Comment if node.raw.len() == 0 => done = true,
+            _ => { problem = true; break }
+        }
+    }
+    if legend.len() > 0 && !problem { kids.push(Node.group("", legend)) }
+    let out: Vec<Node> = [Node.group("", kids)]
+    if problem { out.push(Node.complaint(s.path, n, .Error, "Figure caption must be a paragraph or empty comment.", raw)) }
+    out
+}
+
+/// The table with its title, which is the argument of the directive.
+priv fn titled(s: Source, n: u64, p: Parts, move table: Vec<Node>) -> Vec<Node> {
+    let title = joined(s, p.arguments)
+    if title.len() == 0 { return table }
+    let notes: Vec<Node> = []
+    let shown = inline_text(s.path, n, title, mut notes)
+    let kids: Vec<Node> = [Node.leaf(.Leaf, title, shown)]
+    for t in move table { for k in move t.kids { kids.push(k) } }
+    let out: Vec<Node> = [Node { kind: .Table, raw: "", text: "", kids }]
+    out.append_move(notes)
+    out
+}
+
+/// A list of rows, each a list of cells.
+priv fn list_table(s: Source, body: Vec<Line>, n: u64, name: str, raw: str) -> Vec<Node> {
+    let p = parts(s, body, true, LIST_TABLE_OPTIONS)
+    if p.problem.len() > 0 { return refused(s, n, name, p.problem, raw) }
+    if p.content.len() == 0 {
+        return [Node.complaint(s.path, n, .Error, "The \"$name\" directive is empty; content required.", raw)]
+    }
+    let nodes = blocks(s, p.content, false)
+    let start = "Error parsing content block for the \"$name\" directive: "
+    if nodes.len() != 1 || nodes[0].kind != .Bullets {
+        return [Node.complaint(s.path, n, .Error, "${start}exactly one bullet list expected.", raw)]
+    }
+    let width: u64 = 0
+    for i in 0..nodes[0].kids.len() {
+        let row = nodes[0].kids[i]
+        if row.kids.len() != 1 || row.kids[0].kind != .Bullets {
+            return [Node.complaint(s.path, n, .Error, "${start}two-level bullet list expected, but row ${i + 1} does not contain a second-level bullet list.", raw)]
+        }
+        let k = row.kids[0].kids.len()
+        if i == 0 { width = k }
+        if k != width {
+            return [Node.complaint(s.path, n, .Error, "${start}uniform two-level bullet list expected, but row ${i + 1} does not contain the same number of items as row 1 ($k vs $width).", raw)]
+        }
+    }
+    let head = std.num.parse_u64(option(p, "header-rows") ?? "0") ?? 0
+    let count = nodes[0].kids.len()
+    if head > 0 && head >= count {
+        let why = if head > count {
+            "$head header row(s) specified but only $count row(s) of data supplied (\"$name\" directive)."
+        } else {
+            "Insufficient data supplied ($count row(s)); no data remaining for table body, required by \"$name\" directive."
+        }
+        return [Node.complaint(s.path, n, .Error, why, raw)]
+    }
+    let widths = blmcp.chars.words((option(p, "widths") ?? "auto").replace(",", " "))
+    if widths.len() != width && !(widths.len() == 1 && widths[0] == "auto") {
+        return [Node.complaint(s.path, n, .Error, "\"$name\" widths do not match the number of columns in table ($width).", raw)]
+    }
+    let columns: Vec<Node> = []
+    for _ in 0..width { columns.push(Node.group("", [])) }
+    let top: Vec<Node> = []
+    let rest: Vec<Node> = []
+    let i: u64 = 0
+    for list in move nodes {
+        for row in move list.kids {
+            let cells: Vec<Node> = []
+            for inner in move row.kids {
+                for c in move inner.kids { cells.push(Node.group("", c.kids)) }
+            }
+            if i < head { top.push(Node.group("", cells)) } else { rest.push(Node.group("", cells)) }
+            i += 1
+        }
+    }
+    if head > 0 { columns.push(Node.group("", top)) }
+    columns.push(Node.group("", rest))
+    titled(s, n, p, [Node { kind: .Table, raw: "", text: "", kids: [Node.group("", columns)] }])
+}

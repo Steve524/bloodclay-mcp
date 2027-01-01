@@ -1,0 +1,145 @@
+// SPDX-FileCopyrightText: 2026 Blender Authors
+//
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// port-of: mcp/blmcp/tools/execute_blender_code.py@fac9bd708ec0476d75efd297f05542e4e16d9687
+// port-of: mcp/blmcp/tools/get_blendfile_summary_datablocks.py@05a4bafb23c419cab0d0c67ca377b4d8360f9145
+// port-of: mcp/blmcp/tools/get_blendfile_summary_missing_files.py@e033d0ef8d0ac4f55d453f00abd2656e0824d92f
+// port-of: mcp/blmcp/tools/get_blendfile_summary_of_linked_libraries.py@19166b5192c6df8d994da041212e13c74b76f4e4
+// port-of: mcp/blmcp/tools/get_blendfile_summary_path_info.py@7e78a62592aacc8a8aa46023cf05a4f402e62e51
+// port-of: mcp/blmcp/tools/get_blendfile_summary_usage_guess.py@c407fd9d2bd0cf615ec3371f9cc3fe345f28d517
+// port-of: mcp/blmcp/tools/get_object_detail_summary.py@ebe0e725720349e937a7ce563c4952a6688b3019
+// port-of: mcp/blmcp/tools/get_objects_summary.py@3e0e3d6db5fd60eb1025faa9e180e851aae475c2
+// port-of: mcp/blmcp/tools/get_screenshot_of_area_as_image.py@ecce11ad91d7578d365b07e51c03ccbf1edb4d4f
+// port-of: mcp/blmcp/tools/get_screenshot_of_window_as_image.py@bdc655be8ae57c999ffddc9d6b8c766ab8690a98
+// port-of: mcp/blmcp/tools/get_screenshot_of_window_as_json.py@045562a1e0a3dfde0c082a254ced6e900c8e7841
+// port-of: mcp/blmcp/tools/jump_to_tab_by_name.py@128f58c64ff4b7368c26061ef0e7f3ee191f9562
+// port-of: mcp/blmcp/tools/jump_to_tab_by_space_type.py@a7cff2aadb901bbf6e052f613df5618e7d90a5b7
+// port-of: mcp/blmcp/tools/jump_to_view3d_object_by_name.py@6627599dc07702bb7a895e3e13aae3ea93f3e29c
+// port-of: mcp/blmcp/tools/jump_to_view3d_object_data_by_name.py@94fb4bf551ea5939a556839179ab6f9aa9e0beaa
+// port-of: mcp/blmcp/tools/render_thumbnail_to_path.py@d55643c04ceedfe933ffb145659d785d751eadb2
+// port-of: mcp/blmcp/tools/render_viewport_to_path.py@ce3244141291d83c354ffa6e0c461e11838131c2
+
+// Runs the tools. Most of them only send their `*_toolcode.py` to Blender, so those need no code of their own here:
+// a new one works as soon as it is in `tools_list.blood`.
+
+namespace blmcp.tools
+
+/// What the tools need, and the docs they have read so far.
+pub struct Tools {
+    /// The folder with upstream's `tools` and `data`.
+    root: str
+    api: Option<blmcp.search.Corpus>
+    manual: Option<blmcp.search.Corpus>
+}
+
+pub fn Tools.new(root: str) -> Tools { Tools { root: blmcp.chars.own(root), api: .None, manual: .None } }
+
+const CLI: str = "_for_cli"
+
+/// Runs a tool. Answers with the `result` of the call, as JSON. Failures are results too, so that the agent sees them.
+pub fn Tools.call(mut t: Tools, name: str, given: Option<str>) -> str
+    needs { std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Fs, std.sys.Stdio }
+{
+    let out = std.bytes.Bytes.new()
+    let known = false
+    let image = false
+    let list = std.json.Doc.parse(TOOLS) ?? std.json.Doc.new()
+    let it = list.root().elems()
+    while it.next(list.root()) is .Some(tool) {
+        if !(tool.get("name") is .Some(n) && n.as_str() is .Some(x) && x == name) { continue }
+        known = true
+        image = tool.get("outputSchema").is_none()
+        let .Some(schema) = tool.get("inputSchema") else { break }
+        try {
+            let args = blmcp.arguments.read(name, schema, given)?
+            let answer = run(mut t, name, args)?
+            push_answer(mut out, answer, image)?
+            return std.text.from_utf8_lossy(out)
+        } catch {
+            blmcp.arguments.Failure { message } => push_failure(mut out, "Error executing tool $name: $message"),
+            blmcp.blender.Unreachable { message } => push_failure(mut out, "Error executing tool $name: $message"),
+            std.sys.IoError { kind, path } => push_failure(mut out, "Error executing tool $name: $path: ${kind.message()}"),
+        }
+        break
+    }
+    if !known { push_failure(mut out, "Unknown tool: $name") }
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn push_failure(mut out: std.bytes.Bytes, message: str) {
+    out.clear()
+    out.push_str("{\"content\":[{\"type\":\"text\",\"text\":")
+    blmcp.json.push_text(mut out, message)
+    out.push_str("}],\"isError\":true}")
+}
+
+/// The JSON that the tool made, or that came from Blender.
+priv fn run(mut t: Tools, name: str, args: Vec<blmcp.arguments.Argument>) -> str
+    needs { std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Fs, std.sys.Stdio }
+    fails { blmcp.arguments.Failure, blmcp.blender.Unreachable, std.sys.IoError }
+{
+    let data = blmcp.docs.join(t.root, "data")
+    match name {
+        // Agents write this code, so its result can be anything.
+        "execute_blender_code" => return blmcp.blender.send(blmcp.arguments.text_of(args, "code"), false)?,
+        "execute_blender_code_for_cli" => return blmcp.blender.run_synced(blmcp.arguments.text_of(args, "blend_file"), blmcp.arguments.text_of(args, "code"))?,
+        "get_python_api_docs" => return blmcp.api_docs.look_up(data, blmcp.arguments.text_of(args, "identifier"))?,
+        "search_api_docs" | "search_manual_docs" => {
+            let q = blmcp.search.Query {
+                text: blmcp.arguments.text_of(args, "query"),
+                max_results: blmcp.arguments.number_of(args, "max_results") ?? 20,
+                context: blmcp.arguments.number_of(args, "context") ?? 0,
+                index: blmcp.arguments.number_of(args, "index"),
+            }
+            if name == "search_api_docs" { return search(mut t.api, data, "api", q)? }
+            return search(mut t.manual, data, "manual", q)?
+        }
+        _ => (),
+    }
+    let tools = blmcp.docs.join(t.root, "tools")
+    if name.ends_with(CLI) {
+        let code = blmcp.toolcode.load(tools, name[..name.len() - CLI.len()], "None")?
+        return blmcp.blender.run_synced(blmcp.arguments.text_of(args, "blend_file"), code)?
+    }
+    blmcp.blender.send(blmcp.toolcode.load(tools, name, blmcp.arguments.python_call(args))?, true)?
+}
+
+/// Reads the files of `scope` if this is the first search in them.
+priv fn search(mut kept: Option<blmcp.search.Corpus>, data: str, scope: str, q: blmcp.search.Query) -> str
+    needs { std.sys.Fs }
+    fails { blmcp.arguments.Failure, std.sys.IoError }
+{
+    let corpus = std.mem.replace(mut kept, .None) ?? blmcp.search.load(data, scope)?
+    defer { kept = .Some(corpus) }
+    blmcp.search.search(mut corpus, q)?
+}
+
+priv fn text_at(n: std.json.DocNode, key: str) -> Option<str> { if n.get(key) is .Some(v) { v.as_str() } else { .None } }
+
+priv fn push_answer(mut out: std.bytes.Bytes, answer: str, image: bool) fails { blmcp.arguments.Failure } {
+    let d = blmcp.json.parse(answer) catch { b => fail blmcp.arguments.Failure { message: "Invalid response from Blender: ${b.format()}" } }
+    let root = d.root()
+    if image {
+        // The add-on and the code in Blender each have a status.
+        if text_at(root, "status") != .Some("ok") { fail blmcp.arguments.Failure { message: text_at(root, "message") ?? "Unknown error" } }
+        let .Some(inner) = root.get("result") else { fail blmcp.arguments.Failure { message: "'result'" } }
+        if text_at(inner, "status") != .Some("ok") { fail blmcp.arguments.Failure { message: text_at(inner, "message") ?? "Unknown error" } }
+        let .Some(data) = text_at(inner, "image_base64") else { fail blmcp.arguments.Failure { message: "'image_base64'" } }
+        out.push_str("{\"content\":[{\"type\":\"image\",\"data\":")
+        blmcp.json.push_text(mut out, data)
+        out.push_str(",\"mimeType\":\"image/png\"}],\"isError\":false}")
+        return
+    }
+    if !root.is_object() {
+        let why = blmcp.arguments.complaint("", "dict_type", "Input should be a valid dictionary", blmcp.json.python_value(root), blmcp.json.python_type(root))
+        fail blmcp.arguments.Failure { message: "1 validation error for DictModel\n$why" }
+    }
+    let pretty = std.bytes.Bytes.new()
+    blmcp.json.push_value(mut pretty, root, .Some(0))
+    out.push_str("{\"content\":[{\"type\":\"text\",\"text\":")
+    blmcp.json.push_text(mut out, std.text.from_utf8_lossy(pretty))
+    out.push_str("}],\"structuredContent\":")
+    blmcp.json.push_value(mut out, root, .None)
+    out.push_str(",\"isError\":false}")
+}

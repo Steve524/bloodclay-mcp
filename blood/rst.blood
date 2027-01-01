@@ -1,0 +1,246 @@
+// SPDX-FileCopyrightText: 2026 Blender Authors
+//
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// port-of: mcp/blmcp/tools_helpers/rst_parse_docs.py@ba874becfe5fe2f8bbb665fe2790efd24b4d930f
+
+// Splits reStructuredText into paragraphs. The Python original gives the files to docutils and walks its tree.
+// This builds the same tree, as far as the walk can see it: `block.blood` has the blocks, `inline.blood` the rest.
+
+namespace blmcp.rst
+
+@derive(Copy)
+pub enum Level {
+    Info
+    Warning
+    Error
+}
+
+@derive(Copy, Eq)
+pub enum Kind {
+    /// `kids` with empty lines between them.
+    Group
+    /// Only `text`.
+    Leaf
+    Paragraph
+    Title
+    Section
+    /// A directive that defines something, such as `.. class::`. `text` is its name.
+    Definition
+    /// The first line of a `Definition`.
+    Signature
+    FieldList
+    Field
+    Bullets
+    Table
+    Target
+    Comment
+    /// What docutils says about a mistake. `text` is the start of it.
+    Message
+    /// `kids` with this between them: nothing, a comma or two spaces.
+    Option
+    OptionGroup
+    OptionItem
+}
+
+pub struct Node {
+    pub kind: Kind
+    /// The source text. The search prefers it over the visible text.
+    pub raw: str
+    pub text: str
+    pub kids: Vec<Node>
+}
+
+pub fn Node.leaf(kind: Kind, move raw: str, move text: str) -> Node { Node { kind, raw, text, kids: [] } }
+pub fn Node.group(move raw: str, move kids: Vec<Node>) -> Node { Node { kind: .Group, raw, text: "", kids } }
+
+pub fn Node.message(path: str, line: u64, level: Level, text: str) -> Node {
+    let tag = match level {
+        .Info => "INFO/1",
+        .Warning => "WARNING/2",
+        .Error => "ERROR/3",
+    }
+    Node { kind: .Message, raw: "", text: "$path:$line: ($tag) ", kids: [Node.leaf(.Leaf, "", blmcp.chars.own(text))] }
+}
+
+/// The message, and the lines that it is about.
+pub fn Node.complaint(path: str, line: u64, level: Level, text: str, about: str) -> Node {
+    let n = Node.message(path, line, level, text)
+    n.kids.push(Node.leaf(.Leaf, blmcp.chars.own(about), blmcp.chars.own(about)))
+    n
+}
+
+priv fn push_text(n: Node, mut out: str) {
+    out.push(n.text_before_kids())
+    let between = match n.kind {
+        .Option => "",
+        .OptionGroup => ", ",
+        .OptionItem => "  ",
+        _ => "\n\n",
+    }
+    for i in 0..n.kids.len() {
+        if i > 0 { out.push(between) }
+        push_text(n.kids[i], mut out)
+    }
+}
+
+priv fn Node.text_before_kids(n: Node) -> view str from { n } {
+    if n.kind == .Definition { "" } else { n.text }
+}
+
+/// Like `astext()` in docutils.
+pub fn Node.visible(n: Node) -> str {
+    let out = ""
+    push_text(n, mut out)
+    out
+}
+
+/// Like `_node_text`.
+priv fn source_or_text(n: Node) -> str {
+    if n.kind == .FieldList {
+        let lines: Vec<str> = []
+        for f in n.kids {
+            if f.kind == .Field {
+                let body = f.kids[1].visible()
+                lines.push(":${f.kids[0].visible()}: ${blmcp.chars.trim(body)}")
+            }
+        }
+        return std.text.join(lines, "\n")
+    }
+    if n.raw.len() > 0 { n.raw.clone() } else { n.visible() }
+}
+
+/// A paragraph of a file and the titles of the sections around it.
+pub struct Paragraph {
+    pub text: str
+    pub sections: Vec<str>
+}
+
+priv struct Walk {
+    out: Vec<Paragraph>
+    sections: Vec<str>
+    /// Titles that wait for the next paragraph, which they become a part of.
+    titles: Vec<str>
+}
+
+priv fn emit(mut w: Walk, move text: str) {
+    if w.titles.len() > 0 {
+        let all = std.mem.replace(mut w.titles, [])
+        all.push(text)
+        text = std.text.join(all, "\n\n")
+    }
+    w.out.push(Paragraph { text, sections: w.sections.clone() })
+}
+
+priv fn walk(mut w: Walk, n: Node) {
+    match n.kind {
+        .Section => {
+            let named = false
+            for k in n.kids {
+                if k.kind == .Title && !named {
+                    named = true
+                    w.sections.push(k.text.clone())
+                    w.titles.push(k.text.clone())
+                } else {
+                    walk(mut w, k)
+                }
+            }
+            if named { w.sections.truncate(w.sections.len() - 1) }
+        }
+        .Title => w.titles.push(n.text.clone()),
+        .Message => (),
+        .Definition => {
+            let parts: Vec<str> = []
+            for k in n.kids {
+                if k.kind != .Definition {
+                    let part = source_or_text(k)
+                    if !blmcp.chars.is_blank(part) { parts.push(part) }
+                }
+            }
+            if parts.len() > 0 { emit(mut w, std.text.join(parts, "\n\n")) }
+            for k in n.kids {
+                if k.kind == .Definition { walk(mut w, k) }
+            }
+        }
+        _ => {
+            let text = source_or_text(n)
+            if !blmcp.chars.is_blank(text) { emit(mut w, text) }
+        }
+    }
+}
+
+pub fn paragraphs_of(nodes: [Node]) -> Vec<Paragraph> {
+    let w = Walk { out: [], sections: [], titles: [] }
+    for n in nodes { walk(mut w, n) }
+    if w.titles.len() > 0 {
+        let text = std.text.join(w.titles, "\n\n")
+        w.out.push(Paragraph { text, sections: w.sections.clone() })
+    }
+    let Walk { out, .. } = move w
+    out
+}
+
+/// The paragraphs of a file. `path` is only for messages.
+pub fn paragraphs(path: str, text: str) -> Vec<Paragraph> { paragraphs_of(parse(path, text.clone())) }
+
+// Finding definitions.
+
+const DEFINITIONS: [str; 10] = [
+    "attribute", "class", "classmethod", "data", "decorator", "exception", "function", "method", "property",
+    "staticmethod",
+]
+
+/// `Scene` for `.. class:: Scene(ID)`.
+priv fn defined_name(n: Node) -> Option<str> {
+    if n.kids.len() == 0 || n.kids[0].kind != .Signature { return .None }
+    let text = n.kids[0].text.clone()
+    let at = text.find(":: ") catch { NotFound {} => return .None }
+    let rest = text[at + 3..]
+    let end = rest.find("(") ?? rest.len()
+    let name: str = blmcp.chars.trim(rest[0..end]).to_owned()
+    if name.len() == 0 { .None } else { .Some(name) }
+}
+
+priv fn collect_definitions(nodes: [Node], mut out: Vec<str>) {
+    for n in nodes {
+        if n.kind != .Definition { collect_definitions(n.kids, mut out); continue }
+        for d in DEFINITIONS {
+            if d == n.text {
+                if defined_name(n) is .Some(name) { out.push(name.clone()) }
+                break
+            }
+        }
+    }
+}
+
+/// The names that a file defines, without those inside others. Sorted, each once.
+pub fn definitions(nodes: [Node]) -> Vec<str> {
+    let all: Vec<str> = []
+    collect_definitions(nodes, mut all)
+    all.sort()
+    let out: Vec<str> = []
+    for name in all {
+        if out.len() == 0 || out[out.len() - 1] != name { out.push(name.clone()) }
+    }
+    out
+}
+
+/// The text of the definition that `parts` lead to, such as `Scene` and then `frame_current`.
+pub fn find_definition(nodes: [Node], parts: [str]) -> Option<str> {
+    for n in nodes {
+        if n.kind != .Definition {
+            if find_definition(n.kids, parts) is .Some(text) { return .Some(text.clone()) }
+            continue
+        }
+        if !(defined_name(n) is .Some(name) && name == parts[0]) { continue }
+        if parts.len() == 1 {
+            let w = Walk { out: [], sections: [], titles: [] }
+            walk(mut w, n)
+            let texts: Vec<str> = []
+            for p in w.out { texts.push(p.text.clone()) }
+            return .Some(std.text.join(texts, "\n\n"))
+        }
+        if find_definition(n.kids, parts[1..]) is .Some(text) { return .Some(text.clone()) }
+    }
+    .None
+}

@@ -1,0 +1,257 @@
+// SPDX-FileCopyrightText: 2026 Blender Authors
+//
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// JSON the way the Python server writes it: numbers, `NaN` and indents like pydantic, and values in messages like `repr`.
+
+namespace blmcp.json
+
+// Python writes these, but they aren't JSON. Nothing else writes numbers like the ones that stand in for them.
+const NOT_JSON: [(str, str); 3] = [("-Infinity", "-1E+999"), ("Infinity", "1E+999"), ("NaN", "0E+999")]
+
+/// Parses what Python's `json.dumps` wrote. Broken characters become `\u{fffd}`.
+pub fn parse(text: str) -> std.json.Doc fails { std.json.Bad } {
+    let o = std.json.ParseOptions { max_depth: 255 }
+    let d = std.json.Doc.new()
+    if !(text.contains("NaN") || text.contains("Infinity")) {
+        std.json.Doc.parse_into_with(mut d, text, o)?
+        return d
+    }
+    let out = std.text.Builder.with_capacity(text.len() + 16)
+    let quoted = false
+    let i: u64 = 0
+    let from: u64 = 0
+    while i < text.len() {
+        let c = text.byte(i)
+        if quoted && c == '\\' { i += 2; continue }
+        if c == '"' { quoted = !quoted }
+        if !quoted && (c == 'N' || c == 'I' || c == '-') {
+            let found = false
+            for k in 0..NOT_JSON.len() {
+                if text.matches_at(i, NOT_JSON[k].0) {
+                    out.push_str(text[from..i])
+                    out.push_str(NOT_JSON[k].1)
+                    i += NOT_JSON[k].0.len()
+                    from = i
+                    found = true
+                    break
+                }
+            }
+            if found { continue }
+        }
+        i += 1
+    }
+    out.push_str(text[from..])
+    let clean = out.finish()
+    std.json.Doc.parse_into_with(mut d, clean, o)?
+    d
+}
+
+/// A JSON string.
+pub fn push_text(mut out: std.bytes.Bytes, s: str) { std.json.push_str_with(mut out, s, std.json.PutStrOptions {}) }
+
+@derive(Copy)
+enum Style {
+    /// Like pydantic.
+    Json
+    /// Like `repr`.
+    Python
+}
+
+priv fn is_float(raw: str) -> bool { raw.contains(".") || raw.contains("e") || raw.contains("E") }
+
+priv fn special(raw: str) -> Option<str> {
+    for k in 0..NOT_JSON.len() {
+        if raw == NOT_JSON[k].1 { return .Some(NOT_JSON[k].0.clone()) }
+    }
+    .None
+}
+
+/// The shortest digits that give the same number, written in one of the two styles.
+priv fn float_text(raw: str, style: Style) -> str {
+    let x = std.num.parse_f64(raw) ?? 0.0
+    if !x.is_finite() { return if x < 0.0 { "-Infinity" } else { "Infinity" } }
+    let s = ""
+    s.push_f64_shortest(x)
+    let digits = ""
+    // The value is 0.DIGITS times ten to the power of `point`.
+    let point: i64 = 0
+    let seen_dot = false
+    let negative = raw.starts_with("-")
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == '.' { seen_dot = true }
+        else if c == 'e' || c == 'E' {
+            point += std.num.parse_i64(s[if s.byte(i + 1) == '+' { i + 2 } else { i + 1 }..]) ?? 0
+            break
+        } else if std.text.is_ascii_digit(c) {
+            if !(digits.len() == 0 && c == '0') {
+                digits.push_byte(c)
+                if !seen_dot { point += 1 }
+            } else if seen_dot { point -= 1 }
+        }
+        i += 1
+    }
+    let n = digits.len()
+    while n > 0 && digits.byte(n - 1) == '0' { n -= 1 }
+    let out: str = if negative { "-" } else { "" }
+    if n == 0 { out.push("0.0"); return out }
+    let e = point - 1
+    let python = style is .Python
+    if e >= 16 || e < (if python { -4i64 } else { -5i64 }) {
+        out.push(digits[..1])
+        if n > 1 { out.push("."); out.push(digits[1..n]) }
+        out.push(if e < 0 { "e-" } else { "e+" })
+        let size = if e < 0 { 0 - e } else { e }
+        if python && size < 10 { out.push("0") }
+        out.push_i64(size)
+        return out
+    }
+    if point <= 0 {
+        out.push("0.")
+        for _ in 0..(0 - point).to_u64() { out.push("0") }
+        out.push(digits[..n])
+        return out
+    }
+    let whole = point.to_u64()
+    for k in 0..whole { out.push(if k < n { digits[k..k + 1] } else { "0" }) }
+    out.push(".")
+    out.push(if whole < n { digits[whole..n] } else { "0" })
+    out
+}
+
+priv fn raw_text(n: std.json.DocNode) -> str { std.text.from_utf8_lossy(n.raw_bytes()) }
+
+/// Writes a value. `indent` is for `json.dumps(indent=2)`, and `None` keeps it on one line.
+/// The one-line form has `null` for `NaN`, because it has to be real JSON.
+pub fn push_value(mut out: std.bytes.Bytes, n: std.json.DocNode, indent: Option<u64>) {
+    if n.is_str() { push_text(mut out, n.as_str() ?? ""); return }
+    if n.is_number() {
+        let raw = raw_text(n)
+        if raw == "-0" { out.push_byte('0'); return }
+        if !is_float(raw) { out.push_str(raw); return }
+        let text = special(raw) ?? float_text(raw, .Json)
+        out.push_str(if indent.is_none() && (text.ends_with("y") || text == "NaN") { "null" } else { text })
+        return
+    }
+    if !(n.is_array() || n.is_object()) { out.push_bytes(n.raw_bytes()); return }
+    let object = n.is_object()
+    out.push_byte(if object { '{' } else { '[' })
+    let inner: Option<u64> = if indent is .Some(k) { .Some(k + 2) } else { .None }
+    let first = true
+    if object {
+        let it = n.fields()
+        while it.next(n) is .Some(f) {
+            if !first { out.push_byte(',') }
+            first = false
+            new_line(mut out, inner)
+            push_text(mut out, f.key_str())
+            out.push_str(if indent.is_some() { ": " } else { ":" })
+            push_value(mut out, f.value, inner)
+        }
+    } else {
+        let it = n.elems()
+        while it.next(n) is .Some(x) {
+            if !first { out.push_byte(',') }
+            first = false
+            new_line(mut out, inner)
+            push_value(mut out, x, inner)
+        }
+    }
+    if !first { new_line(mut out, indent) }
+    out.push_byte(if object { '}' } else { ']' })
+}
+
+priv fn new_line(mut out: std.bytes.Bytes, indent: Option<u64>) {
+    let .Some(k) = indent else { return }
+    out.push_byte('\n')
+    for _ in 0..k { out.push_byte(' ') }
+}
+
+// Python.
+
+priv fn is_hidden(c: u32) -> bool {
+    c < 32 || (c >= 0x7f && c <= 0xa0) || c == 0xad || c == 0x1680 || (c >= 0x2000 && c <= 0x200f) || (c >= 0x2028 && c <= 0x202f)
+        || (c >= 0x205f && c <= 0x206f) || c == 0x3000 || (c >= 0xe000 && c <= 0xf8ff) || c == 0xfeff || (c >= 0xfff0 && c <= 0xfffb)
+}
+
+/// A Python string literal, like `repr`.
+pub fn python_text(s: str) -> str {
+    let quote: str = if s.contains("'") && !s.contains("\"") { "\"" } else { "'" }
+    let out = std.text.Builder.with_capacity(s.len() + 16)
+    out.push_str(quote)
+    let i: u64 = 0
+    while i < s.len() {
+        let e = blmcp.chars.next(s, i)
+        let c = blmcp.chars.at(s, i)
+        if c == '\\' { out.push_str("\\\\") }
+        else if c == '\n' { out.push_str("\\n") }
+        else if c == '\r' { out.push_str("\\r") }
+        else if c == '\t' { out.push_str("\\t") }
+        else if c == '\'' && quote == "'" { out.push_str("\\'") }
+        else if is_hidden(c) {
+            let wide: u64 = if c < 256 { 2 } else { 4 }
+            out.push_str(if wide == 2 { "\\x" } else { "\\u" })
+            out.push_str(std.text.fmt_hex_u64(c.to_u64(), wide))
+        } else { out.push_str(s[i..e]) }
+        i = e
+    }
+    out.push_str(quote)
+    out.finish()
+}
+
+/// What Python calls the type of a value.
+pub fn python_type(n: std.json.DocNode) -> str {
+    if n.is_str() { "str" } else if n.is_bool() { "bool" } else if n.is_null() { "NoneType" } else if n.is_array() { "list" }
+    else if n.is_object() { "dict" } else if is_float(raw_text(n)) { "float" } else { "int" }
+}
+
+/// Like `repr` for a value.
+pub fn python_value(n: std.json.DocNode) -> str {
+    if n.is_str() { return python_text(n.as_str() ?? "") }
+    if n.is_null() { return "None" }
+    if n.is_bool() { return if n.as_bool() ?? false { "True" } else { "False" } }
+    if n.is_number() {
+        let raw = raw_text(n)
+        return if is_float(raw) { float_text(raw, .Python) } else { raw }
+    }
+    let parts: Vec<str> = []
+    if n.is_array() {
+        let it = n.elems()
+        while it.next(n) is .Some(x) { parts.push(python_value(x)) }
+        return "[${std.text.join(parts, ", ")}]"
+    }
+    let it = n.fields()
+    while it.next(n) is .Some(f) { parts.push("${python_text(f.key_str())}: ${python_value(f.value)}") }
+    "{${std.text.join(parts, ", ")}}"
+}
+
+priv fn both(text: str) -> (str, str) fails { std.json.Bad, std.Malformed } {
+    let d = parse(text)?
+    let a = std.bytes.Bytes.new()
+    push_value(mut a, d.root(), .Some(0))
+    let b = std.bytes.Bytes.new()
+    push_value(mut b, d.root(), .None)
+    (a.to_str()?, b.to_str()?)
+}
+
+test "numbers are written like pydantic writes them" {
+    let (_, b) = both("[1e-4, 1.5e-05, 1e-05, 1.25e-06, 1e-07, 9999999999999998.0, 1e+16, 12345678901234567.0, 0.1, -1e-7, 5e-324, 123456.789e3, 1.0, -0.0, -0, 123456789012345678901234567890]")?
+    assert b == "[0.0001,0.000015,0.00001,1.25e-6,1e-7,9999999999999998.0,1e+16,1.2345678901234568e+16,0.1,-1e-7,5e-324,123456789.0,1.0,-0.0,0,123456789012345678901234567890]"
+}
+
+test "values that aren't JSON stay in the text only" {
+    let (a, b) = both("{\"a\": NaN, \"b\": [-Infinity], \"NaN\": \"Infinity \\\" NaN\", \"c\": [], \"d\": {}}")?
+    assert a == "{\n  \"a\": NaN,\n  \"b\": [\n    -Infinity\n  ],\n  \"NaN\": \"Infinity \\\" NaN\",\n  \"c\": [],\n  \"d\": {}\n}"
+    assert b == "{\"a\":null,\"b\":[null],\"NaN\":\"Infinity \\\" NaN\",\"c\":[],\"d\":{}}"
+}
+
+test "broken JSON is refused" {
+    for bad in ["Infinity-", "NaN\"", "-", "I", "{\"a\": -InfinityN}", "[NaN", "\"\\"] { assert (try parse(bad)).is_err() }
+}
+
+test "values in messages look like Python" {
+    let d = parse("[\"it's\", \"a\\\"'\\n\\u200b\\u00e9\", null, true, 1.5, 1e-05, 1e+30, {\"k\": [1]}]")?
+    assert python_value(d.root()) == "[\"it's\", 'a\"\\'\\n\\u200b\u{e9}', None, True, 1.5, 1e-05, 1e+30, {'k': [1]}]"
+}

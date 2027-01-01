@@ -1,0 +1,136 @@
+// SPDX-FileCopyrightText: 2026 Blender Authors
+//
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// The Model Context Protocol, as the Python server speaks it through its `mcp` package 1.30.
+// Blood's own `mcp` package isn't used: it refuses the versions before 2025-06-18 that this server supports, and it
+// answers mistakes in other words.
+
+namespace blmcp.protocol
+
+const VERSIONS: [str; 4] = ["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"]
+pub const NAME: str = "blender-mcp"
+/// Upstream's version. `+blood` tells this server from the Python one, which shows the version of its `mcp` package.
+pub const VERSION: str = "1.0.2+blood"
+
+pub const UNREADABLE: str = "{\"method\":\"notifications/message\",\"params\":{\"level\":\"error\",\"logger\":\"mcp.server.exception_handler\",\"data\":\"Internal Server Error\"},\"jsonrpc\":\"2.0\"}"
+const BAD_PARAMS: str = "\"error\":{\"code\":-32602,\"message\":\"Invalid request parameters\",\"data\":\"\"}"
+const NO_METHOD: str = "\"error\":{\"code\":-32601,\"message\":\"Method not found\"}"
+
+pub fn is_known(version: str) -> bool {
+    for v in VERSIONS { if v == version { return true } }
+    false
+}
+
+pub fn known() -> str { std.text.join(VERSIONS.to_vec(), ", ") }
+
+pub struct Server {
+    pub tools: blmcp.tools.Tools
+    instructions: str
+    /// The client has connected. Before that it may only do that and ping.
+    pub ready: bool
+}
+
+pub struct BadPrompts {
+    pub message: str
+}
+
+/// `root` is the folder with upstream's `tools` and `data`.
+pub fn Server.new(root: str) -> Server needs { std.sys.Fs } fails { BadPrompts, std.sys.IoError } {
+    let text = blmcp.docs.read(blmcp.docs.join(blmcp.docs.join(root, "data"), "prompts.yml"))?
+    let doc = yaml.Doc.parse(text) catch { _ => fail BadPrompts { message: "prompts.yml isn't valid YAML" } }
+    let instructions: Option<str> = if doc.doc_root(0) is .Some(top) && doc.get(top, "initial_instructions") is .Some(id) { doc.as_str(id) } else { .None }
+    let .Some(words) = instructions else { fail BadPrompts { message: "prompts.yml has no `initial_instructions`" } }
+    Server { tools: blmcp.tools.Tools.new(root), instructions: words, ready: false }
+}
+
+priv fn reply(id: str, body: str) -> Option<str> { .Some("{\"jsonrpc\":\"2.0\",\"id\":$id,$body}") }
+
+priv fn is_text(n: std.json.DocNode, key: str) -> bool { n.get(key) is .Some(v) && v.is_str() }
+
+/// The fields that any request can have: `_meta` with a `progressToken`, and `task` with a `ttl`.
+priv fn has_good_extras(p: std.json.DocNode) -> bool {
+    for (key, inner) in [("_meta", "progressToken"), ("task", "ttl")] {
+        let .Some(field) = p.get(key) else { continue }
+        if field.is_null() { continue }
+        if !field.is_object() { return false }
+        if field.get(inner) is .Some(v) {
+            let fits = if key == "_meta" { v.is_str() || blmcp.arguments.is_number(v) } else { blmcp.json.python_type(v) == "int" }
+            if !v.is_null() && !fits { return false }
+        }
+    }
+    true
+}
+
+/// Answers one message. `None` if it needs no answer.
+pub fn Server.answer(mut s: Server, message: str) -> Option<str>
+    needs { std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Fs, std.sys.Stdio }
+{
+    let d = blmcp.json.parse(message) catch { std.json.Bad { .. } => return .Some(UNREADABLE.clone()) }
+    let root = d.root()
+    let version = if root.get("jsonrpc") is .Some(v) { v.as_str() ?? "" } else { "" }
+    let params = root.get("params")
+    let fits = params is .None || (params is .Some(p) && (p.is_object() || p.is_null()))
+    let .Some(method) = (if root.get("method") is .Some(m) { m.as_str() } else { Option<str>.None }) else { return .Some(UNREADABLE.clone()) }
+    if version != "2.0" || !fits { return .Some(UNREADABLE.clone()) }
+
+    // Without a proper id it is a notification.
+    let id = ""
+    if root.get("id") is .Some(n) {
+        if n.as_str() is .Some(t) {
+            let b = std.bytes.Bytes.new()
+            blmcp.json.push_text(mut b, t)
+            id = std.text.from_utf8_lossy(b)
+        } else if blmcp.json.python_type(n) == "int" {
+            id = std.text.from_utf8_lossy(n.raw_bytes())
+        }
+    }
+    if id.len() == 0 {
+        if method == "notifications/initialized" { s.ready = true }
+        return .None
+    }
+    let p = params ?? root
+    let given = params is .Some(x) && x.is_object()
+    if given && !has_good_extras(p) { return reply(id, BAD_PARAMS) }
+    if method == "ping" { return reply(id, "\"result\":{}") }
+    if method == "initialize" {
+        let good = given && is_text(p, "protocolVersion") && p.get("capabilities") is .Some(c) && c.is_object()
+            && p.get("clientInfo") is .Some(i) && is_text(i, "name") && is_text(i, "version")
+        if !good { return reply(id, BAD_PARAMS) }
+        let wanted = if p.get("protocolVersion") is .Some(v) { v.as_str() ?? "" } else { "" }
+        s.ready = true
+        let used = VERSIONS[3].clone()
+        for v in VERSIONS { if v == wanted { used = v.clone() } }
+        let b = std.bytes.Bytes.new()
+        blmcp.json.push_text(mut b, s.instructions)
+        return reply(id, "\"result\":{\"protocolVersion\":\"$used\",\"capabilities\":{\"experimental\":{},\"prompts\":{\"listChanged\":false},\"resources\":{\"subscribe\":false,\"listChanged\":false},\"tools\":{\"listChanged\":false}},\"serverInfo\":{\"name\":\"$NAME\",\"version\":\"$VERSION\"},\"instructions\":${std.text.from_utf8_lossy(b)}}")
+    }
+    if !s.ready { return reply(id, BAD_PARAMS) }
+    let page = !given || p.get("cursor").is_none() || is_text(p, "cursor") || (p.get("cursor") is .Some(c) && c.is_null())
+    match method {
+        "tools/list" => if page { reply(id, "\"result\":{\"tools\":${blmcp.tools.TOOLS}}") } else { reply(id, BAD_PARAMS) },
+        "prompts/list" => if page { reply(id, "\"result\":{\"prompts\":[]}") } else { reply(id, BAD_PARAMS) },
+        "resources/list" => if page { reply(id, "\"result\":{\"resources\":[]}") } else { reply(id, BAD_PARAMS) },
+        "resources/templates/list" => if page { reply(id, "\"result\":{\"resourceTemplates\":[]}") } else { reply(id, BAD_PARAMS) },
+        "tools/call" => {
+            let .Some(name) = (if given && p.get("name") is .Some(n) { n.as_str() } else { Option<str>.None }) else { return reply(id, BAD_PARAMS) }
+            let args: Option<str> = .None
+            if p.get("arguments") is .Some(a) {
+                if a.is_object() { args = .Some(std.text.from_utf8_lossy(a.raw_bytes())) } else if !a.is_null() { return reply(id, BAD_PARAMS) }
+            }
+            reply(id, "\"result\":${s.tools.call(name, args)}")
+        }
+        "prompts/get" | "resources/read" => {
+            let (key, what) = if method == "prompts/get" { ("name", "prompt") } else { ("uri", "resource") }
+            let .Some(name) = (if given && p.get(key) is .Some(n) { n.as_str() } else { Option<str>.None }) else { return reply(id, BAD_PARAMS) }
+            if what == "resource" && !name.contains(":") { return reply(id, BAD_PARAMS) }
+            let b = std.bytes.Bytes.new()
+            blmcp.json.push_text(mut b, "Unknown $what: $name")
+            reply(id, "\"error\":{\"code\":0,\"message\":${std.text.from_utf8_lossy(b)}}")
+        }
+        // Part of the protocol, but this server has nothing for them.
+        "completion/complete" | "resources/subscribe" | "resources/unsubscribe" | "logging/setLevel" | "tasks/list"
+        | "tasks/get" | "tasks/result" | "tasks/cancel" => reply(id, NO_METHOD),
+        _ => reply(id, BAD_PARAMS),
+    }
+}

@@ -1,0 +1,46 @@
+// SPDX-FileCopyrightText: 2026 Blender Authors
+//
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// port-of: mcp/blmcp/tools_helpers/__init__.py@f6a0f7766fda05d9060793c9f1c1f7a4ba4908c2
+
+// The Python code that the tools run in Blender. It stays in upstream's `*_toolcode.py` files, and is read from there.
+
+namespace blmcp.toolcode
+
+const INCLUDE_BEGIN: str = "# @include_begin: "
+const INCLUDE_END: str = "# @include_end"
+
+/// The code of a tool, with a call to its `main`. `call` is what goes between the brackets.
+pub fn load(tools: str, name: str, call: str) -> str needs { std.sys.Fs } fails { blmcp.arguments.Failure, std.sys.IoError } {
+    let file = blmcp.docs.join(tools, "${name}_toolcode.py")
+    let text = blmcp.docs.read(file)?
+    let out = std.text.Builder.with_capacity(text.len() + 4096)
+    let skip = false
+    for l in text.lines() {
+        if l.starts_with(INCLUDE_BEGIN) {
+            let part = blmcp.docs.read(blmcp.docs.join(tools, blmcp.chars.own(blmcp.chars.trim(l[INCLUDE_BEGIN.len()..]))))?
+            out.push_str(part)
+            if !part.ends_with("\n") { out.push_str("\n") }
+            skip = true
+        } else if skip {
+            if l.starts_with(INCLUDE_END) { skip = false }
+        } else {
+            out.push_str(l)
+            out.push_str("\n")
+        }
+    }
+    if skip { fail blmcp.arguments.Failure { message: "Missing $INCLUDE_END in $file" } }
+    // `main` returns its result, or a function that says when it is finished.
+    out.push_str("""
+
+    _rv = main($call)
+    if callable(_rv):
+        check_is_finished = _rv
+        result = {}
+    else:
+        result = _rv._asdict()
+
+    """)
+    out.finish()
+}

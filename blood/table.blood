@@ -1,0 +1,297 @@
+// SPDX-FileCopyrightText: 2026 Blender Authors
+//
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// Tables that are drawn with characters, as docutils 0.23.2 reads them (`tableparser.py`).
+
+namespace blmcp.rst
+
+/// A line by terminal columns: for each, the byte where its character starts. Wide characters take two.
+priv fn columns_of(s: Source, l: Line) -> Vec<u64> {
+    let t = view_of(s, l)
+    let out = Vec.with_capacity<u64>(t.len() + 1)
+    let i: u64 = 0
+    while i < t.len() {
+        for _ in 0..blmcp.chars.columns(blmcp.chars.at(t, i)) { out.push(l.a + i) }
+        i = blmcp.chars.next(t, i)
+    }
+    out.push(l.b)
+    out
+}
+
+struct Grid {
+    lines: Vec<Line>
+    columns: Vec<Vec<u64>>
+}
+
+priv fn grid_of(s: Source, move lines: Vec<Line>) -> Grid {
+    let columns: Vec<Vec<u64>> = []
+    for l in lines { columns.push(columns_of(s, l)) }
+    Grid { lines, columns }
+}
+
+priv fn char_at(s: Source, g: Grid, row: u64, column: u64) -> u8 {
+    if column + 1 >= g.columns[row].len() { 0 } else { s.text.byte(g.columns[row][column]) }
+}
+
+/// The text between columns `left` and `right` of some rows, without the indent they share.
+priv fn cell(s: Source, g: Grid, top: u64, left: u64, bottom: u64, right: u64) -> Vec<Line> {
+    let out: Vec<Line> = []
+    let indent: u64 = right
+    for i in top..bottom {
+        let c = g.columns[i]
+        let last = c.len() - 1
+        let a = c[std.num.min(left, last)]
+        let b = c[std.num.min(right, last)]
+        let end = a + blmcp.chars.trim_end(s.text[a..b])
+        let l = Line { a, b: end, n: g.lines[i].n }
+        if !empty(l) { indent = std.num.min(indent, spaces(s, l)) }
+        out.push(l)
+    }
+    for i in 0..out.len() { out[i].a = std.num.min(out[i].a + indent, out[i].b) }
+    out
+}
+
+struct Cell {
+    row: u64
+    column: u64
+    lines: Vec<Line>
+}
+
+priv fn table_node(s: Source, widths: u64, head: [Cell], body: [Cell]) -> Node {
+    let parts: Vec<Node> = []
+    for _ in 0..widths { parts.push(Node.group("", [])) }
+    if head.len() > 0 { parts.push(Node.group("", table_rows(s, head))) }
+    parts.push(Node.group("", table_rows(s, body)))
+    Node { kind: .Table, raw: "", text: "", kids: [Node.group("", parts)] }
+}
+
+priv fn table_rows(s: Source, cells: [Cell]) -> Vec<Node> {
+    let out: Vec<Node> = []
+    let row = std.u64.MAX
+    for c in cells {
+        if c.row != row {
+            out.push(Node.group("", []))
+            row = c.row
+        }
+        let k = out.len() - 1
+        out[k].kids.push(Node.group("", blocks(s, c.lines, false)))
+    }
+    out
+}
+
+priv fn bad_table(s: Source, lines: [Line], at: u64, why: str) -> Node {
+    Node.complaint(s.path, lines[0].n + at, .Error, if why.len() > 0 { "Malformed table.\n$why" } else { "Malformed table." }, joined(s, lines))
+}
+
+priv fn after_table(s: Source, lines: [Line], next: u64, mut t: Tree) -> u64 {
+    if next < lines.len() && !empty(lines[next]) {
+        add(mut t, Node.message(s.path, lines[next].n, .Warning, "Blank line required after table."))
+    }
+    next
+}
+
+priv fn grid_table(s: Source, lines: [Line], i: u64, mut t: Tree) -> u64 {
+    let end = i
+    while end < lines.len() && !empty(lines[end]) {
+        let c = view_of(s, lines[end]).byte(0)
+        if c != '+' && c != '|' { break }
+        end += 1
+    }
+    let last = end
+    while last > i + 1 && !is_grid_top(view_of(s, lines[last - 1])) { last -= 1 }
+    let found = last > i + 2
+    let g = grid_of(s, lines[i..if found { last } else { end }].to_vec())
+    let wide = g.columns[0].len() - 1
+    if !found {
+        add(mut t, bad_table(s, g.lines, 0, "Bottom border missing or corrupt."))
+        return after_table(s, lines, end, mut t)
+    }
+    for k in 0..g.lines.len() {
+        let c = char_at(s, g, k, wide - 1)
+        if g.columns[k].len() - 1 != wide || (c != '+' && c != '|') {
+            add(mut t, bad_table(s, g.lines, k, "Right border not aligned or missing."))
+            return after_table(s, lines, last, mut t)
+        }
+    }
+    match move scan_grid(s, g) {
+        .Some(n) => add(mut t, n),
+        .None => add(mut t, bad_table(s, g.lines, 0, "Malformed table; parse incomplete.")),
+    }
+    after_table(s, lines, last, mut t)
+}
+
+/// A row between the head and the body is drawn with `=`.
+priv fn is_rule_char(c: u8) -> bool { c == '-' || c == '=' }
+
+priv fn scan_grid(s: Source, g: Grid) -> Option<Node> {
+    let bottom = g.lines.len() - 1
+    let right = g.columns[0].len() - 2
+    let split_at: u64 = 0
+    for k in 1..bottom {
+        let w = view_of(s, g.lines[k])
+        if w.starts_with("+=") && w.ends_with("=+") { split_at = k }
+    }
+    let done = Vec.filled<u64>(right + 1, 0)
+    let corners: Vec<(u64, u64)> = [(0, 0)]
+    let cells: Vec<Cell> = []
+    let column_edges: Vec<u64> = [0]
+    while corners.len() > 0 {
+        let best: u64 = 0
+        for k in 1..corners.len() {
+            let (r, c) = corners[k]
+            if r < corners[best].0 || (r == corners[best].0 && c < corners[best].1) { best = k }
+        }
+        let (top, left) = corners[best]
+        corners.swap_remove(best) catch { NotFound {} => return .None }
+        if top == bottom || left == right || done[left] > top { continue }
+        let .Some((low, far)) = scan_cell(s, g, top, left) else { continue }
+        for c in left..far { done[c] = low }
+        cells.push(Cell { row: top, column: left, lines: cell(s, g, top + 1, left + 1, low, far) })
+        if !column_edges.contains(far) { column_edges.push(far) }
+        corners.push((top, far))
+        corners.push((low, left))
+    }
+    for c in 0..right { if done[c] != bottom { return .None } }
+    cells.sort_by { a, b => if a.row != b.row { a.row.cmp(b.row) } else { a.column.cmp(b.column) } }
+    let head: u64 = 0
+    while head < cells.len() && cells[head].row < split_at { head += 1 }
+    let v = cells.view_of()
+    .Some(table_node(s, column_edges.len() - 1, v[..head], v[head..]))
+}
+
+/// The bottom right corner of the cell whose top left one is given.
+priv fn scan_cell(s: Source, g: Grid, top: u64, left: u64) -> Option<(u64, u64)> {
+    let right = g.columns[0].len() - 2
+    for x in left + 1..=right {
+        let c = char_at(s, g, top, x)
+        if c == '+' {
+            for y in top + 1..g.lines.len() {
+                let d = char_at(s, g, y, x)
+                if d == '+' {
+                    if closes_cell(s, g, top, left, y, x) { return .Some((y, x)) }
+                } else if d != '|' { break }
+            }
+        } else if !is_rule_char(c) { return .None }
+    }
+    .None
+}
+
+priv fn closes_cell(s: Source, g: Grid, top: u64, left: u64, bottom: u64, right: u64) -> bool {
+    for x in left + 1..right {
+        let c = char_at(s, g, bottom, x)
+        if c != '+' && !is_rule_char(c) { return false }
+    }
+    if char_at(s, g, bottom, left) != '+' { return false }
+    for y in top + 1..bottom {
+        let c = char_at(s, g, y, left)
+        if c != '+' && c != '|' { return false }
+    }
+    true
+}
+
+priv fn simple_table(s: Source, lines: [Line], i: u64, mut t: Tree) -> u64 {
+    let wide = lines[i].b - lines[i].a
+    let end: u64 = 0
+    let found: u64 = 0
+    let k = i + 1
+    while k < lines.len() {
+        if !empty(lines[k]) && only(view_of(s, lines[k]), '=', ' ') {
+            if lines[k].b - lines[k].a != wide {
+                add(mut t, bad_table(s, lines[i..k + 1], k - i, "Bottom border or header rule does not match top border."))
+                return after_table(s, lines, k + 1, mut t)
+            }
+            found += 1
+            end = k
+            if found == 2 || k + 1 == lines.len() || empty(lines[k + 1]) { break }
+        }
+        k += 1
+    }
+    if k >= lines.len() {
+        let last = if found > 0 { end + 1 } else { lines.len() }
+        let why = if found > 0 { "No bottom table border found or no blank line after table bottom." } else { "No bottom table border found." }
+        add(mut t, bad_table(s, lines[i..last], 0, why))
+        return after_table(s, lines, last, mut t)
+    }
+    let g = grid_of(s, lines[i..end + 1].to_vec())
+    match move scan_simple(s, g) {
+        .Some(n) => add(mut t, n),
+        .None => add(mut t, bad_table(s, g.lines, 0, "Text in column margin or a column span that doesn't fit.")),
+    }
+    after_table(s, lines, end + 1, mut t)
+}
+
+priv fn runs(t: str, c: u8) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let i: u64 = 0
+    while i < t.len() {
+        if t.byte(i) != c { i += 1; continue }
+        let from = i
+        while i < t.len() && t.byte(i) == c { i += 1 }
+        out.push((from, i))
+    }
+    out
+}
+
+priv fn scan_simple(s: Source, g: Grid) -> Option<Node> {
+    let columns = runs(view_of(s, g.lines[0]), '=')
+    let bottom = g.lines.len() - 1
+    let split_at: u64 = 0
+    for k in 1..bottom {
+        if !empty(g.lines[k]) && only(view_of(s, g.lines[k]), '=', ' ') { split_at = k }
+    }
+    let cells: Vec<Cell> = []
+    let from: u64 = 1
+    let has_text = false
+    for k in 1..bottom + 1 {
+        let l = g.lines[k]
+        let w = view_of(s, l)
+        let rule = !empty(l) && (k == bottom || k == split_at || only(w, '-', ' '))
+        if rule {
+            let spans = runs(w, if w.byte(0) == '=' { '=' } else { '-' })
+            if from < k || spans.len() != columns.len() {
+                if !simple_row(s, g, from, k, spans, mut columns, mut cells) { return .None }
+            }
+            from = k + 1
+            has_text = false
+        } else if !empty(cell(s, g, k, columns[0].0, k + 1, columns[0].1)[0]) {
+            if has_text && from != k {
+                if !simple_row(s, g, from, k, columns.clone(), mut columns, mut cells) { return .None }
+            }
+            from = k
+            has_text = true
+        } else if !has_text {
+            from = k + 1
+        }
+    }
+    let head: u64 = 0
+    while head < cells.len() && cells[head].row <= split_at && split_at > 0 { head += 1 }
+    let v = cells.view_of()
+    .Some(table_node(s, columns.len(), v[..head], v[head..]))
+}
+
+priv fn simple_row(s: Source, g: Grid, from: u64, to: u64, spans: Vec<(u64, u64)>, mut columns: Vec<(u64, u64)>, mut cells: Vec<Cell>) -> bool {
+    let k: u64 = 0
+    for i in 0..spans.len() {
+        let (a, b) = spans[i]
+        // A span starts and ends where columns do.
+        if k >= columns.len() || columns[k].0 != a { return false }
+        let last = i + 1 == spans.len()
+        while !last && k < columns.len() && columns[k].1 != b { k += 1 }
+        if k >= columns.len() { return false }
+        k += 1
+        let right = b
+        if last {
+            // The last column has no right border.
+            for y in from..to { right = std.num.max(right, g.columns[y].len() - 1) }
+            let n = columns.len() - 1
+            columns[n].1 = std.num.max(columns[n].1, right)
+        } else {
+            for y in from..to {
+                for l in cell(s, g, y, b, y + 1, spans[i + 1].0) { if !empty(l) { return false } }
+            }
+        }
+        cells.push(Cell { row: from, column: a, lines: cell(s, g, from, a, to, right) })
+    }
+    true
+}

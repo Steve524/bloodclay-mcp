@@ -1,3 +1,8 @@
+> **This is Bloodclay's fork.** It adds the same MCP server written in Blood, in [`blood/`](blood/README.md). That one
+> starts in 7 ms instead of about 1 s, searches the docs at least 5 times as fast, and its background jobs don't hang on Windows.
+> [How to build it and use it with Bloodclay](blood/README.md#build). Everything below is from the
+> [original](https://projects.blender.org/lab/blender_mcp), which isn't affiliated with this fork.
+
 # Blender MCP
 
 ## Overview

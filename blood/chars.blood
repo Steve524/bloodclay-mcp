@@ -1,0 +1,148 @@
+// SPDX-FileCopyrightText: 2026 Blender Authors
+//
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// What Python's `str` methods and `re` call a space or a letter, and what docutils calls a delimiter.
+
+namespace blmcp.chars
+
+priv fn in_table(table: [u32], c: u32) -> bool {
+    let lo: u64 = 0
+    let hi = table.len() / 2
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if c > table[mid * 2 + 1] { lo = mid + 1 } else { hi = mid }
+    }
+    lo * 2 < table.len() && c >= table[lo * 2]
+}
+
+priv fn is_wide_space(c: u32) -> bool {
+    c == 0x85 || c == 0xa0 || c == 0x1680 || (c >= 0x2000 && c <= 0x200a) || c == 0x2028 || c == 0x2029 || c == 0x202f
+        || c == 0x205f || c == 0x3000
+}
+
+/// Like `str.isspace`.
+@inline
+pub fn is_space(c: u32) -> bool {
+    if c < 128 { c == 32 || (c >= 9 && c <= 13) || (c >= 28 && c <= 31) } else { is_wide_space(c) }
+}
+
+/// Like `\w`.
+@inline
+pub fn is_word(c: u32) -> bool {
+    if c < 128 {
+        (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'
+    } else {
+        in_table(WORD, c)
+    }
+}
+
+/// The character that starts at byte `at`.
+@inline
+pub fn at(s: str, at: u64) -> u32 {
+    let b = s.byte(at)
+    if b < 128 { b.to_u32() } else { std.text.decode_char(s, at).c }
+}
+
+/// The character that ends before byte `at`.
+@inline
+pub fn before(s: str, at: u64) -> u32 {
+    let b = s.byte(at - 1)
+    if b < 128 { b.to_u32() } else { std.text.decode_char(s, std.text.char_start_before(s, at)).c }
+}
+
+/// The byte after the character that starts at `at`.
+@inline
+pub fn next(s: str, at: u64) -> u64 { at + std.text.scalar_len(s.byte(at)) }
+
+pub fn starts_word(s: str, i: u64) -> bool { i < s.len() && is_word(at(s, i)) }
+pub fn starts_space(s: str, i: u64) -> bool { i < s.len() && is_space(at(s, i)) }
+
+/// Inline markup can start after this character.
+pub fn opens(c: u32) -> bool {
+    if c >= 128 { return is_space(c) || in_table(BEFORE_START, c) }
+    is_space(c) || c == '"' || c == '\'' || c == '(' || c == '-' || c == '/' || c == ':' || c == '<' || c == '[' || c == '{'
+}
+
+/// Inline markup can end at byte `i`.
+pub fn closes(s: str, i: u64) -> bool {
+    if i >= s.len() { return true }
+    let c = at(s, i)
+    if c >= 128 { return is_space(c) || in_table(AFTER_END, c) }
+    is_space(c) || c == 0 || c == '!' || c == '"' || c == '\'' || c == ')' || c == ',' || c == '-' || c == '.' || c == '/'
+        || c == ':' || c == ';' || c == '>' || c == '?' || c == '\\' || c == ']' || c == '}'
+}
+
+/// `a` and `b` are an opening and closing pair, such as brackets.
+pub fn are_pair(a: u32, b: u32) -> bool {
+    for i in 0..PAIRS.len() / 2 {
+        if PAIRS[i * 2] == a && PAIRS[i * 2 + 1] == b { return true }
+    }
+    false
+}
+
+/// A copy that outlives `s`, also if that is a part of another text.
+pub fn own(s: str) -> str {
+    let out = std.text.with_capacity(s.len())
+    out.push(s)
+    out
+}
+
+pub fn trim_start(s: str) -> u64 {
+    let i: u64 = 0
+    while i < s.len() && is_space(at(s, i)) { i = next(s, i) }
+    i
+}
+
+pub fn trim_end(s: str) -> u64 {
+    let i = s.len()
+    while i > 0 && is_space(before(s, i)) { i = std.text.char_start_before(s, i) }
+    i
+}
+
+/// Like `str.strip`.
+pub fn trim(s: str) -> view str from { s } {
+    let a = trim_start(s)
+    let b = trim_end(s)
+    if a >= b { s[0..0] } else { s[a..b] }
+}
+
+pub fn is_blank(s: str) -> bool { trim_start(s) == s.len() }
+
+/// Like `str.split` without a separator.
+pub fn words(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let i = trim_start(s)
+    while i < s.len() {
+        let from = i
+        while i < s.len() && !is_space(at(s, i)) { i = next(s, i) }
+        out.push(s[from..i].clone())
+        while i < s.len() && is_space(at(s, i)) { i = next(s, i) }
+    }
+    out
+}
+
+/// Terminal columns, like `docutils.utils.column_width`.
+pub fn width(s: str) -> u64 {
+    let n: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        let c = at(s, i)
+        n += if c < 128 { 1 } else { columns(c) }
+        i = next(s, i)
+    }
+    n
+}
+
+pub fn columns(c: u32) -> u64 {
+    let ch = std.text.Char(c)
+    if std.text.combining_class(ch) != 0 { 0 } else if std.text.char_width(ch) == 2 { 2 } else { 1 }
+}
+
+test "spaces, letters and trimming follow Python" {
+    assert trim("\u{a0} a b\u{2003}\x1c") == "a b"
+    assert words(" a\tb\u{3000}c ").len() == 3
+    assert is_word('\u{e9}') && is_word('\u{b2}') && !is_word('\u{d7}')
+    assert is_blank("") && is_blank(" \x1f")
+    assert are_pair('(', ')') && !are_pair('(', ']') && are_pair('\u{201c}', '\u{201d}')
+}

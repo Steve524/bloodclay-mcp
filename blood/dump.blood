@@ -1,0 +1,52 @@
+// SPDX-FileCopyrightText: 2026 Blender Authors
+//
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// Prints what the parser makes of files, for `check_parser.py`.
+
+namespace blmcp.dump
+
+priv fn strings(mut out: std.bytes.Bytes, list: [str]) {
+    out.push_byte('[')
+    for i in 0..list.len() {
+        if i > 0 { out.push_byte(',') }
+        std.json.push_str_with(mut out, list[i], std.json.PutStrOptions {})
+    }
+    out.push_byte(']')
+}
+
+/// Arguments: the data folder, then a file with one path per line.
+pub fn main() fails { std.sys.IoError } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        for path in blmcp.docs.read(args[1])?.lines() {
+            let out = std.bytes.Bytes.new()
+            let nodes = blmcp.rst.parse("x", blmcp.docs.read("${args[0]}/$path")?)
+            out.push_byte('[')
+            std.json.push_str_with(mut out, path, std.json.PutStrOptions {})
+            out.push_str(",[")
+            let first = true
+            for p in blmcp.rst.paragraphs_of(nodes) {
+                if !first { out.push_byte(',') }
+                first = false
+                out.push_byte('[')
+                std.json.push_str_with(mut out, p.text, std.json.PutStrOptions {})
+                out.push_byte(',')
+                strings(mut out, p.sections)
+                out.push_byte(']')
+            }
+            out.push_str("],")
+            let names = blmcp.rst.definitions(nodes)
+            strings(mut out, names)
+            out.push_str(",{")
+            for i in 0..names.len() {
+                if i > 0 { out.push_byte(',') }
+                std.json.push_str_with(mut out, names[i], std.json.PutStrOptions {})
+                out.push_byte(':')
+                std.json.push_str_with(mut out, blmcp.rst.find_definition(nodes, names.view_of()[i..i + 1]) ?? "", std.json.PutStrOptions {})
+            }
+            out.push_str("}]\n")
+            std.sys.Stdio.write_out(out)?
+        }
+    }
+}
