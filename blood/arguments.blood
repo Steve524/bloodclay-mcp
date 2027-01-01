@@ -88,6 +88,9 @@ priv fn number(n: std.json.DocNode) -> Result<Value, Problem> {
     .Ok(.Number(x.to_i64()))
 }
 
+/// pydantic reads this as a whole number.
+pub fn is_number(n: std.json.DocNode) -> bool { number(n).is_ok() }
+
 const YES: [str; 6] = ["1", "true", "t", "yes", "y", "on"]
 const NO: [str; 6] = ["0", "false", "f", "no", "n", "off"]
 

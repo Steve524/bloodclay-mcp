@@ -48,6 +48,7 @@ priv fn serve_stdio(mut server: blmcp.protocol.Server)
             at = start
             if start >= input.len() { break }
         }
+        if start == 0 { continue }
         let rest = if start < input.len() { input.view_of()[start..].to_vec() } else { [] }
         input.clear()
         input.push_bytes(rest)

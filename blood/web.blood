@@ -32,7 +32,7 @@ priv fn preflight(req: http.Request) -> http.Response {
 }
 
 /// Why a request can't be answered, if it can't.
-priv fn refusal(req: http.Request) -> Option<http.Response> {
+priv fn refusal(req: http.Request, connects: bool) -> Option<http.Response> {
     let accept = std.text.ascii_lower_str(req.header("accept") ?? "")
     if !(accept.contains("application/json") && accept.contains(EVENTS)) {
         return .Some(problem(406, -32600, "Not Acceptable: Client must accept both application/json and text/event-stream"))
@@ -40,7 +40,8 @@ priv fn refusal(req: http.Request) -> Option<http.Response> {
     if !std.text.ascii_lower_str(req.header("content-type") ?? "").starts_with("application/json") {
         return .Some(http.Response.text(400, "Invalid Content-Type header"))
     }
-    if req.header("mcp-protocol-version") is .Some(v) && !blmcp.protocol.is_known(v) {
+    // A client that connects may ask for a version that this server doesn't know. They then agree on another.
+    if !connects && req.header("mcp-protocol-version") is .Some(v) && !blmcp.protocol.is_known(v) {
         return .Some(problem(400, -32600, "Bad Request: Unsupported protocol version: $v. Supported versions: ${blmcp.protocol.known()}"))
     }
     .None
@@ -65,9 +66,11 @@ layer App(move server: blmcp.protocol.Server): http.App
         if std.text.from_utf8_lossy(req.path()) != "/" { return cors(req, http.Response.text(404, "Not Found")) }
         // The Python server keeps a GET open for messages that it never sends. Clients know this answer too.
         if !(method is .Post) { return cors(req, problem(405, -32600, "Method Not Allowed").with_header("Allow", "POST")) }
-        if refusal(req) is .Some(r) { return cors(req, r) }
         let message = std.text.from_utf8_lossy(req.body_bytes())
-        if (try blmcp.json.parse(message)).is_err() { return cors(req, problem(400, -32700, "Parse error: this isn't JSON")) }
+        let parsed = try blmcp.json.parse(message)
+        let connects = parsed is .Ok(d) && d.root().get("method") is .Some(m) && m.as_str() is .Some(name) && name == "initialize"
+        if refusal(req, connects) is .Some(r) { return cors(req, r) }
+        if parsed.is_err() { return cors(req, problem(400, -32700, "Parse error: this isn't JSON")) }
         let .Some(s) = std.sync.Shared.with_mutex(kept, { mut k => std.mem.replace(mut k, .None) }) else {
             return cors(req, http.Response.status(503))
         }

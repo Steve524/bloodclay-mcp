@@ -32,6 +32,7 @@ pub fn send(code: str, strict: bool) -> str
     let port = std.num.parse_u64(blmcp.chars.own(blmcp.chars.trim(port_text))) catch {
         _ => fail blmcp.arguments.Failure { message: "BLENDER_MCP_PORT isn't a number: ${blmcp.json.python_text(port_text)}" }
     }
+    if port > 65535 { fail blmcp.arguments.Failure { message: "BLENDER_MCP_PORT must be 0-65535, not $port" } }
     let out = std.bytes.Bytes.new()
     out.push_str("{\"type\": \"execute\", \"code\": ")
     std.json.push_str_with(mut out, code, std.json.PutStrOptions { escape_non_ascii: true })
