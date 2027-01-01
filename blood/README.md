@@ -19,7 +19,8 @@ Measured on Windows 11 with an i9-14900K, on its slow cores. Most of a tool call
 
 ## Build
 
-Needs Blood 0.0.28 and Clang 16 or newer. Run this in this folder. In PowerShell:
+Needs Blood 0.0.30 and Clang 16 or newer. With another version of Blood, run `blood pkg update` first, then the checks
+below. Run this in this folder. In PowerShell:
 
 ```powershell
 $env:BLOOD_CC = "C:\Program Files\LLVM\bin\clang.exe"  # If Clang isn't on the PATH.
