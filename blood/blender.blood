@@ -1,0 +1,204 @@
+// SPDX-FileCopyrightText: 2026 Blender Authors
+//
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// port-of: mcp/blmcp/tools_helpers/connection.py@7f7018607e806c53cd06858127828a2bd1b5937e
+// port-of: mcp/blmcp/tools_helpers/blender_cli.py@66a45359912a4f20bc5b61d26a090eb05288ecb2
+
+// Runs Python code in Blender: in an open one through its add-on, or in a new one without a window.
+
+namespace blmcp.blender
+
+const TIMEOUT_NS: u64 = 300_000_000_000
+const CLI_TIMEOUT_NS: u64 = 120_000_000_000
+const RESULT_MARK: str = "__BLMCP_RESULT__"
+const ERROR_MARK: str = "__BLMCP_ERROR__"
+
+/// No Blender answered. Background jobs then use the file as it is.
+pub struct Unreachable {
+    pub message: str
+}
+
+priv fn setting(name: str, fallback: str) -> str needs { std.sys.Env } { std.sys.Env.var(name) ?? fallback.clone() }
+
+/// Sends `code` to the add-on, and returns its answer, which is JSON.
+/// `strict` refuses a result that isn't JSON. Otherwise the add-on writes such values as text.
+pub fn send(code: str, strict: bool) -> str
+    needs { std.sys.Env, std.sys.Net, std.sys.Dns, std.sys.Poll }
+    fails { Unreachable, blmcp.arguments.Failure }
+{
+    let host = setting("BLENDER_MCP_HOST", "localhost")
+    let port_text = setting("BLENDER_MCP_PORT", "9876")
+    let port = std.num.parse_u64(blmcp.chars.own(blmcp.chars.trim(port_text))) catch {
+        _ => fail blmcp.arguments.Failure { message: "BLENDER_MCP_PORT isn't a number: ${blmcp.json.python_text(port_text)}" }
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"type\": \"execute\", \"code\": ")
+    std.json.push_str_with(mut out, code, std.json.PutStrOptions { escape_non_ascii: true })
+    out.push_str(if strict { ", \"strict_json\": true}\0" } else { ", \"strict_json\": false}\0" })
+
+    let answer = exchange(host, port.to_u16(), out) catch {
+        std.sys.IoError { kind, .. } => fail Unreachable {
+            message: if kind is .TimedOut {
+                "Blender connection timed out at $host:$port"
+            } else if kind is .Other { code } && code == std.os.ECONNREFUSED {
+                "Cannot connect to Blender at $host:$port. Ensure Blender is running with the MCP addon enabled and the server started."
+            } else {
+                "Socket error communicating with Blender at $host:$port: ${kind.message()}"
+            }
+        },
+        _ => fail Unreachable { message: "Socket error communicating with Blender at $host:$port: cannot find this host" },
+    }
+    if answer.len() == 0 { fail Unreachable { message: "Empty response from Blender" } }
+    let end: u64 = std.bytes.find_byte(answer, 0, answer.len(), 0)
+    std.text.from_utf8_slice(answer.view_of()[..end]) catch {
+        std.Malformed { at } => fail Unreachable { message: "Invalid response from Blender at $host:$port: byte $at isn't UTF-8" }
+    }
+}
+
+priv fn exchange(host: str, port: u16, request: std.bytes.Bytes) -> std.bytes.Bytes
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll }
+    fails { std.sys.IoError, std.sys.DnsError }
+{
+    // Only IPv4, like the original: the add-on listens there.
+    let found: Option<std.sys.SocketAddr> = .None
+    for ip in std.sys.Dns.resolve(host)? {
+        if (try std.sys.SocketAddr.parse_ip(ip, port)).ok() is .Some(a) && a.is_v4() { found = .Some(a); break }
+    }
+    let .Some(address) = found else { fail std.sys.DnsError.NotFound { host: host.clone() } }
+    let fd = std.sys.Net.connect(address, .Some(std.os.Timespec { sec: 300, nsec: 0 }))?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.send(fd, request)?
+    std.sys.Net.set_nonblocking(fd, true)?
+    let poller = std.sys.Poll.open()?
+    defer std.sys.Poll.close(mut poller) ?? ()
+    std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    let events: Vec<std.sys.PollEvent> = []
+    let answer = std.bytes.Bytes.new()
+    loop {
+        if std.sys.Poll.wait(mut poller, mut events, .Some(TIMEOUT_NS))? == 0 { fail std.sys.IoError { kind: .TimedOut, path: host.clone() } }
+        let from = answer.len()
+        let n = std.sys.Net.recv(fd, mut answer) catch {
+            std.sys.IoError { kind, path } => if kind is .WouldBlock { continue } else { fail std.sys.IoError { kind, path } }
+        }
+        if n == 0 || std.bytes.find_byte(answer, from, answer.len(), 0) < answer.len() { break }
+    }
+    answer
+}
+
+/// The code around the code. It prints the result after a mark, because Blender prints other things too.
+priv fn wrapped(code: str) -> str {
+    let literal = blmcp.json.python_text(code)
+    """
+    import json
+    try:
+        _ns = {'result': {}}
+        exec($literal, _ns)
+        _result = _ns['result']
+        if not isinstance(_result, dict):
+            raise TypeError(
+                'The `result` variable must be a dict, not ' +
+                type(_result).__name__ +
+                '. Wrap your return value: `result = {"key": value}`')
+        print("$RESULT_MARK" + json.dumps(_result, default=repr))
+    except Exception as ex:
+        print("$ERROR_MARK" + json.dumps(str(ex)))
+
+    """
+}
+
+/// Opens `file` in a new Blender without a window, runs `code` there, and returns its `result`, which is JSON.
+pub fn run(file: str, code: str) -> str
+    needs { std.sys.Env, std.sys.Process }
+    fails { blmcp.arguments.Failure }
+{
+    let program = setting("BLENDER_PATH", "blender")
+    let c = std.sys.command(program)
+    c.args = ["--background", file.clone(), "--python-expr", wrapped(code)]
+    c.timeout_ns = CLI_TIMEOUT_NS
+    // This gives Blender an empty input. Sharing ours made it hang on Windows, because this program is reading from it.
+    let done = std.sys.Process.run_status(c) catch {
+        std.sys.IoError { kind, .. } => fail blmcp.arguments.Failure {
+            message: if kind is .TimedOut { "Blender CLI timed out after 120s" }
+                else if kind is .NotFound { "Blender executable not found at '$program'. Set the BLENDER_PATH environment variable to the correct path." }
+                else if code.len() > 30_000 { "Cannot start Blender: ${kind.message()}. The code may be too long for this system's command line. Put it in a file, and run that." }
+                else { "Cannot start Blender at '$program': ${kind.message()}" }
+        }
+    }
+    let stdout = done.stdout.replace("\r\n", "\n")
+    for l in stdout.lines() {
+        if l.starts_with(RESULT_MARK) { return l[RESULT_MARK.len()..].clone() }
+        if l.starts_with(ERROR_MARK) {
+            let why = std.json.decode<str>(l[ERROR_MARK.len()..]) catch { std.json.Bad { .. } => l.clone() }
+            fail blmcp.arguments.Failure { message: "Blender error: $why" }
+        }
+    }
+    fail blmcp.arguments.Failure { message: "No result marker in Blender output.\nstdout: $stdout\nstderr: ${done.stderr.replace("\r\n", "\n")}" }
+}
+
+const ASK_STATE: str = "import bpy, os\nresult = {\"is_dirty\": bpy.data.is_dirty, \"filepath\": bpy.data.filepath}\n"
+
+priv fn same_file(a: str, b: str) -> bool needs { std.sys.Fs } {
+    let x = std.sys.Fs.resolve(a) catch { std.sys.IoError { .. } => blmcp.docs.normal(a) }
+    let y = std.sys.Fs.resolve(b) catch { std.sys.IoError { .. } => blmcp.docs.normal(b) }
+    if std.os.target() is .Windows {
+        return std.text.lower(x.replace("/", "\\")) == std.text.lower(y.replace("/", "\\"))
+    }
+    x == y
+}
+
+/// An unused name like `/path/to/file_mcp_0001.blend`.
+priv fn numbered(file: str) -> str needs { std.sys.Fs } fails { blmcp.arguments.Failure } {
+    let ext = std.path.extension_in(std.path.host_flavor(), file) ?? ""
+    let dot: u64 = if ext.len() > 0 && !ext.starts_with(".") { 1 } else { 0 }
+    let base = file.len() - ext.len() - dot
+    for i in 1..10000 {
+        let digits = ""
+        digits.push_u64_pad_start(i, 4, std.text.Char('0'))
+        let candidate = "${file[..base]}_mcp_$digits${file[base..]}"
+        if !(std.sys.Fs.exists(candidate) ?? true) { return candidate }
+    }
+    fail blmcp.arguments.Failure { message: "Could not find an unused numbered path for '$file'" }
+}
+
+/// The `message` or the `result` of an answer.
+priv fn result_of(answer: str) -> std.json.Doc fails { blmcp.arguments.Failure } {
+    let d = blmcp.json.parse(answer) catch { b => fail blmcp.arguments.Failure { message: "Invalid response from Blender: ${b.format()}" } }
+    let status = if d.root().get("status") is .Some(n) { n.as_str() ?? "" } else { "" }
+    if status == "ok" { return d }
+    let message = if d.root().get("message") is .Some(n) { n.as_str() ?? "Unknown error" } else { "Unknown error" }
+    fail blmcp.arguments.Failure { message }
+}
+
+/// Like `run`. If an open Blender has unsaved changes in the same file, it uses a copy with them.
+pub fn run_synced(file: str, code: str) -> str
+    needs { std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Fs, std.sys.Stdio }
+    fails { blmcp.arguments.Failure }
+{
+    let answer = send(ASK_STATE, true) catch {
+        Unreachable { .. } => return run(file, code)?,
+        _ => ?
+    }
+    if (try blmcp.json.parse(answer)).is_err() { return run(file, code)? }
+    let d = result_of(answer)?
+    let .Some(state) = d.root().get("result") else { return run(file, code)? }
+    let dirty = if state.get("is_dirty") is .Some(n) { n.as_bool() ?? false } else { false }
+    let open = if state.get("filepath") is .Some(n) { n.as_str() ?? "" } else { "" }
+    if !dirty || open.len() == 0 || !same_file(file, open) { return run(file, code)? }
+
+    let copy = numbered(file)?
+    defer remove_copy(copy)
+    let save = "import bpy\nbpy.ops.wm.save_as_mainfile(filepath=${blmcp.json.python_text(copy)}, copy=True)\n"
+    let saved = send(save, true) catch {
+        Unreachable { message } => fail blmcp.arguments.Failure { message },
+        _ => ?
+    }
+    let _ = result_of(saved)?
+    run(copy, code)?
+}
+
+priv fn remove_copy(copy: str) needs { std.sys.Fs, std.sys.Stdio } {
+    std.sys.Fs.remove(copy) catch {
+        std.sys.IoError { kind, .. } => std.sys.Stdio.eprintln("Failed to remove temporary file '$copy': ${kind.message()}")
+    }
+}

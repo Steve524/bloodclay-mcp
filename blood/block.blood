@@ -1,0 +1,940 @@
+// SPDX-FileCopyrightText: 2026 Blender Authors
+//
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// The blocks of reStructuredText, as docutils 0.23.2 reads them (`states.py`, `statemachine.py`).
+// docutils runs nested state machines over lists of lines. Here each block is a function over a slice of lines,
+// and a line is only a range of the text, so nothing is copied until a node needs its text.
+
+namespace blmcp.rst
+
+@derive(Copy)
+pub struct Line {
+    pub a: u64
+    pub b: u64
+    /// The line number in the file.
+    pub n: u64
+}
+
+pub struct Source {
+    pub path: str
+    pub text: str
+}
+
+@inline
+pub fn view_of(s: Source, l: Line) -> view str from { s } { s.text[l.a..l.b] }
+
+@inline
+pub fn empty(l: Line) -> bool { l.a >= l.b }
+
+pub fn joined(s: Source, lines: [Line]) -> str {
+    let out = ""
+    for i in 0..lines.len() {
+        if i > 0 { out.push("\n") }
+        out.push(view_of(s, lines[i]))
+    }
+    out
+}
+
+/// Python's `splitlines`, `expandtabs(3)` and `rstrip`. `text` changes only if it has rare characters.
+priv fn split(mut text: str) -> Vec<Line> {
+    let b: [u8] = text
+    let rare = false
+    for c in b {
+        if (c < 32 && c != '\n') || c == 0xc2 || c == 0xe2 { rare = true; break }
+    }
+    if rare { text = plain_lines(text) }
+    let out: Vec<Line> = []
+    let at: u64 = 0
+    while at < text.len() {
+        let end = text.find_from("\n", at) ?? text.len()
+        let l: view str = text[at..end]
+        out.push(Line { a: at, b: at + blmcp.chars.trim_end(l), n: out.len() + 1 })
+        at = end + 1
+    }
+    out
+}
+
+priv fn plain_lines(text: str) -> str {
+    let out = std.text.Builder.with_capacity(text.len() + 64)
+    let column: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        let c = blmcp.chars.at(text, i)
+        let e = blmcp.chars.next(text, i)
+        if c == '\t' {
+            loop {
+                out.push_byte(' ')
+                column += 1
+                if column % 3 == 0 { break }
+            }
+        } else if c == 11 || c == 12 {
+            out.push_byte(' ')
+            column += 1
+        } else if c == '\n' || c == '\r' || (c >= 28 && c <= 30) || c == 0x85 || c == 0x2028 || c == 0x2029 {
+            out.push_byte('\n')
+            column = 0
+            if c == '\r' && e < text.len() && text.byte(e) == '\n' { i = e + 1; continue }
+        } else {
+            out.push_str(text[i..e])
+            column += 1
+        }
+        i = e
+    }
+    out.finish()
+}
+
+pub fn parse(path: str, move text: str) -> Vec<Node> {
+    let lines = split(mut text)
+    blocks(Source { path: path.clone(), text }, lines, true)
+}
+
+// Indented blocks.
+
+/// Lines cut from others, without their indent.
+pub struct Cut {
+    pub lines: Vec<Line>
+    /// The first line after it.
+    pub next: u64
+    /// An empty line follows, or nothing.
+    pub blank: bool
+}
+
+@derive(Copy)
+pub struct CutOptions {
+    until_blank: bool = false
+    keep_indent: bool = false
+    keep_top: bool = false
+    /// Bytes to skip in the first line, which then needs no indent itself.
+    first: Option<u64> = .None
+    /// The indent of the other lines. Otherwise it is the smallest one.
+    indent: Option<u64> = .None
+}
+
+priv fn spaces(s: Source, l: Line) -> u64 {
+    let n: u64 = 0
+    while l.a + n < l.b && s.text.byte(l.a + n) == ' ' { n += 1 }
+    n
+}
+
+pub fn cut(s: Source, lines: [Line], start: u64, o: CutOptions) -> Cut {
+    let end = start
+    if o.first.is_some() { end += 1 }
+    let indent: u64 = o.indent ?? std.u64.MAX
+    let blank = true
+    while end < lines.len() {
+        let l = lines[end]
+        if empty(l) {
+            if o.until_blank { break }
+        } else {
+            let n = spaces(s, l)
+            if n == 0 || (o.indent is .Some(want) && n < want) {
+                blank = end > start && empty(lines[end - 1])
+                break
+            }
+            if o.indent.is_none() { indent = std.num.min(indent, n) }
+        }
+        end += 1
+    }
+    let out = lines[start..end].to_vec()
+    let from: u64 = 0
+    if o.first is .Some(skip) && out.len() > 0 {
+        out[0].a = std.num.min(out[0].a + skip, out[0].b)
+        from = 1
+    }
+    if !o.keep_indent && indent != std.u64.MAX {
+        for i in from..out.len() { out[i].a = std.num.min(out[i].a + indent, out[i].b) }
+    }
+    if !o.keep_top { trim_top(mut out) }
+    Cut { lines: out, next: end, blank }
+}
+
+priv fn trim_top(mut v: Vec<Line>) {
+    let n: u64 = 0
+    while n < v.len() && empty(v[n]) { n += 1 }
+    if n > 0 { v = v.view_of()[n..].to_vec() }
+}
+
+priv fn trim_bottom(mut v: Vec<Line>) {
+    while v.len() > 0 && empty(v[v.len() - 1]) { v.truncate(v.len() - 1) }
+}
+
+// What a line starts. Each answers the end of the marker and the spaces after it, or `None`.
+
+/// The end of the spaces after `i`, if there are any or the line ends.
+priv fn gap(t: str, i: u64) -> Option<u64> {
+    if i > t.len() { return .None }
+    let e = i
+    while e < t.len() && t.byte(e) == ' ' { e += 1 }
+    if e > i || e == t.len() { .Some(e) } else { .None }
+}
+
+/// The bullet takes up to 3 bytes, but always 1 column.
+priv fn bullet_end(t: str) -> Option<u64> {
+    let c = blmcp.chars.at(t, 0)
+    if c == '-' || c == '+' || c == '*' || c == 0x2022 || c == 0x2023 || c == 0x2043 { gap(t, blmcp.chars.next(t, 0)) } else { .None }
+}
+
+pub fn field_end(t: str) -> Option<u64> {
+    let n = t.len()
+    if n < 3 || t.byte(0) != ':' || t.byte(1) == ':' || t.byte(1) == ' ' { return .None }
+    let i: u64 = 1
+    while i < n {
+        let c = t.byte(i)
+        if c == '\\' {
+            if i + 1 >= n { return .None }
+            i = blmcp.chars.next(t, i + 1)
+            continue
+        }
+        if c == ':' && (i + 1 == n || t.byte(i + 1) == ' ' || t.byte(i + 1) == '`') {
+            return if t.byte(i - 1) == ' ' { .None } else { gap(t, i + 1) }
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn is_option_char(c: u8) -> bool { std.text.is_ascii_alnum(c) || c == '_' || c == '-' }
+
+priv fn option_argument_end(t: str, i: u64) -> Option<u64> {
+    if i >= t.len() { return .None }
+    let e = i + 1
+    if std.text.is_ascii_alpha(t.byte(i)) {
+        while e < t.len() && is_option_char(t.byte(e)) { e += 1 }
+        return .Some(e)
+    }
+    if t.byte(i) != '<' { return .None }
+    while e < t.len() && t.byte(e) != '<' && t.byte(e) != '>' { e += 1 }
+    if e > i + 1 && e < t.len() && t.byte(e) == '>' { .Some(e + 1) } else { .None }
+}
+
+/// Like `-o FILE, --output=FILE  `.
+priv fn option_end(t: str, i: u64 = 0) -> Option<u64> {
+    let n = t.len()
+    if i + 1 >= n { return .None }
+    let c = t.byte(i)
+    let long = c == '/' || (c == '-' && t.byte(i + 1) == '-')
+    let e = i + 1
+    if long {
+        if c == '-' { e += 1 }
+        if e >= n || !std.text.is_ascii_alnum(t.byte(e)) { return .None }
+        while e < n && is_option_char(t.byte(e)) { e += 1 }
+    } else {
+        if (c != '-' && c != '+') || !std.text.is_ascii_alnum(t.byte(e)) { return .None }
+        e += 1
+    }
+    let spaced = e < n && (t.byte(e) == ' ' || (long && t.byte(e) == '='))
+    let with = if spaced { option_argument_end(t, e + 1) } else if long { Option<u64>.None } else { option_argument_end(t, e) }
+    if with is .Some(w) && option_tail(t, w) is .Some(end) { return .Some(end) }
+    option_tail(t, e)
+}
+
+priv fn option_tail(t: str, e: u64) -> Option<u64> {
+    if e + 2 < t.len() && t.byte(e) == ',' && t.byte(e + 1) == ' ' && option_end(t, e + 2) is .Some(end) { return .Some(end) }
+    if gap(t, e) is .Some(end) && (end == t.len() || end >= e + 2) { .Some(end) } else { .None }
+}
+
+priv fn is_grid_top(t: str) -> bool {
+    if t.len() < 5 || !t.starts_with("+-") || !t.ends_with("-+") { return false }
+    for c in std.bytes.of_str(t) {
+        if c != '-' && c != '+' { return false }
+    }
+    true
+}
+
+priv fn only(t: str, c: u8, other: u8) -> bool {
+    for i in 0..t.len() {
+        if t.byte(i) != c && t.byte(i) != other { return false }
+    }
+    t.len() > 0 && t.byte(0) == c
+}
+
+priv fn is_simple_top(t: str) -> bool { only(t, '=', ' ') && t.contains(" ") }
+
+/// One punctuation character, repeated.
+priv fn is_rule(t: str) -> bool {
+    let c = t.byte(0)
+    if c <= 32 || c >= 127 || std.text.is_ascii_alnum(c) { return false }
+    only(t, c, c)
+}
+
+@derive(Copy, Eq)
+enum Starts {
+    Blank
+    Indent
+    Bullet { end: u64 }
+    Number { end: u64 }
+    Field { end: u64 }
+    Option { end: u64 }
+    Doctest
+    Bar { end: u64 }
+    Grid
+    Simple
+    Explicit { end: u64 }
+    Anonymous { end: u64 }
+    Rule
+    Text
+}
+
+priv fn starts(s: Source, l: Line) -> Starts {
+    if empty(l) { return .Blank }
+    let t = view_of(s, l)
+    let c = t.byte(0)
+    if c == ' ' { return .Indent }
+    if c >= 'a' && c <= 'z' && (t.len() < 2 || std.text.is_ascii_alpha(t.byte(1))) && !is_roman(t, 0) { return .Text }
+    if bullet_end(t) is .Some(end) { return .Bullet { end } }
+    if numbering(t) is .Some(x) { return .Number { end: x.end } }
+    if c == ':' && field_end(t) is .Some(end) { return .Field { end } }
+    if (c == '-' || c == '+' || c == '/') && option_end(t) is .Some(end) { return .Option { end } }
+    if t.starts_with(">>>") && gap(t, 3).is_some() { return .Doctest }
+    if c == '|' && gap(t, 1) is .Some(end) { return .Bar { end } }
+    if c == '+' && is_grid_top(t) { return .Grid }
+    if c == '=' && is_simple_top(t) { return .Simple }
+    if t.starts_with("..") && gap(t, 2) is .Some(end) { return .Explicit { end } }
+    if t.starts_with("__") && gap(t, 2) is .Some(end) { return .Anonymous { end } }
+    if is_rule(t) { return .Rule }
+    .Text
+}
+
+// Numbered lists.
+
+@derive(Copy, Eq)
+enum Sequence { Auto, Arabic, LowerAlpha, UpperAlpha, LowerRoman, UpperRoman }
+
+@derive(Copy)
+struct Numbering {
+    /// `(`, `)` or `.`, for `(1)`, `1)` and `1.`.
+    format: u8
+    from: u64
+    to: u64
+    end: u64
+}
+
+priv fn is_roman(t: str, i: u64) -> bool {
+    let c = std.text.ascii_lower(t.byte(i))
+    c == 'i' || c == 'v' || c == 'x' || c == 'l' || c == 'c' || c == 'd' || c == 'm'
+}
+
+priv fn fits(t: str, q: Sequence) -> bool {
+    if t.len() == 0 { return false }
+    let upper = q == .UpperAlpha || q == .UpperRoman
+    if q == .Auto { return t == "#" }
+    if (q == .LowerAlpha || q == .UpperAlpha) && t.len() != 1 { return false }
+    for i in 0..t.len() {
+        let c = t.byte(i)
+        let good = match q {
+            .Arabic => std.text.is_ascii_digit(c),
+            .LowerAlpha | .UpperAlpha => std.text.is_ascii_alpha(c) && std.text.is_ascii_upper(c) == upper,
+            _ => is_roman(t, i) && std.text.is_ascii_upper(c) == upper,
+        }
+        if !good { return false }
+    }
+    true
+}
+
+priv fn numbering(t: str) -> Option<Numbering> {
+    let open = t.byte(0) == '('
+    let from: u64 = if open { 1 } else { 0 }
+    let to = from
+    while to < t.len() && (std.text.is_ascii_alnum(t.byte(to)) || t.byte(to) == '#') { to += 1 }
+    if to == from || to >= t.len() { return .None }
+    let close = t.byte(to)
+    if !(close == ')' || (close == '.' && !open)) { return .None }
+    let word = t[from..to]
+    if !(fits(word, .Auto) || fits(word, .Arabic) || fits(word, .LowerAlpha) || fits(word, .UpperAlpha)
+        || fits(word, .LowerRoman) || fits(word, .UpperRoman)) { return .None }
+    let end = gap(t, to + 1)?
+    .Some(Numbering { format: if open { '(' } else { close }, from, to, end })
+}
+
+const ROMAN: [(u64, str); 13] = [
+    (1000, "m"), (900, "cm"), (500, "d"), (400, "cd"), (100, "c"), (90, "xc"), (50, "l"), (40, "xl"), (10, "x"),
+    (9, "ix"), (5, "v"), (4, "iv"), (1, "i"),
+]
+
+priv fn roman(number: u64) -> Option<str> {
+    let n = number
+    if n == 0 || n > 4999 { return .None }
+    let out = ""
+    for i in 0..ROMAN.len() {
+        while n >= ROMAN[i].0 {
+            out.push(ROMAN[i].1)
+            n -= ROMAN[i].0
+        }
+    }
+    .Some(out)
+}
+
+priv fn sequence_of(t: str, expected: Option<Sequence>) -> Sequence {
+    if t == "#" { return .Auto }
+    if expected is .Some(q) {
+        if fits(t, q) { return q }
+    } else if t == "i" {
+        return .LowerRoman
+    } else if t == "I" {
+        return .UpperRoman
+    }
+    if fits(t, .Arabic) { .Arabic } else if fits(t, .LowerAlpha) { .LowerAlpha } else if fits(t, .UpperAlpha) { .UpperAlpha }
+        else if fits(t, .LowerRoman) { .LowerRoman } else { .UpperRoman }
+}
+
+priv fn ordinal_of(t: str, q: Sequence) -> Option<u64> {
+    match q {
+        .Auto => .Some(1),
+        .Arabic => (try std.num.parse_u64(t)).ok(),
+        .LowerAlpha => .Some(t.byte(0).to_u64() - 96),
+        .UpperAlpha => .Some(t.byte(0).to_u64() - 64),
+        _ => {
+            let low = std.text.ascii_lower_str(t)
+            let at: u64 = 0
+            let n: u64 = 0
+            for i in 0..ROMAN.len() {
+                while low.matches_at(at, ROMAN[i].1) {
+                    n += ROMAN[i].0
+                    at += ROMAN[i].1.len()
+                }
+            }
+            if at == low.len() && roman(n) is .Some(back) && back == low { .Some(n) } else { .None }
+        }
+    }
+}
+
+priv fn numbered(n: u64, q: Sequence) -> Option<str> {
+    match q {
+        .Auto => .Some("#"),
+        .Arabic => .Some("$n"),
+        .LowerAlpha => if n > 26 { .None } else { .Some(std.text.from_scalar(96 + n.to_u32())) },
+        .UpperAlpha => if n > 26 { .None } else { .Some(std.text.from_scalar(64 + n.to_u32())) },
+        .LowerRoman => roman(n),
+        .UpperRoman => .Some(std.text.ascii_upper_str(roman(n)?)),
+    }
+}
+
+/// A number only starts a list if the next line is empty, indented or the next number.
+priv fn is_numbered_item(s: Source, lines: [Line], i: u64, ordinal: Option<u64>, q: Sequence, format: u8) -> bool {
+    let .Some(n) = ordinal else { return false }
+    if i + 1 >= lines.len() || empty(lines[i + 1]) { return true }
+    let t = view_of(s, lines[i + 1])
+    if t.byte(0) == ' ' { return true }
+    let .Some(word) = numbered(n + 1, q) else { return false }
+    let open = if format == '(' { "(" } else { "" }
+    let close = if format == '.' { "." } else { ")" }
+    t.starts_with("$open$word$close ") || t.starts_with("$open#$close ")
+}
+
+// Blocks.
+
+/// The nodes so far. New ones go into the innermost open section.
+struct Tree {
+    done: Vec<Node>
+    open: Vec<Node>
+    /// The underline of each section level, or the overline and underline.
+    styles: Vec<str>
+}
+
+priv fn add(mut t: Tree, move n: Node) {
+    let k = t.open.len()
+    if k > 0 { t.open[k - 1].kids.push(n) } else { t.done.push(n) }
+}
+
+priv fn add_all(mut t: Tree, move nodes: Vec<Node>) {
+    for n in move nodes { add(mut t, n) }
+}
+
+priv fn close_to(mut t: Tree, level: u64) {
+    while t.open.len() > level {
+        if (try t.open.pop()).ok() is .Some(n) { add(mut t, n) }
+    }
+}
+
+priv fn unindent_note(s: Source, lines: [Line], next: u64, what: str) -> Node {
+    let n = if next < lines.len() { lines[next].n } else { lines[next - 1].n + 1 }
+    Node.message(s.path, n, .Warning, "$what ends without a blank line; unexpected unindent.")
+}
+
+pub fn blocks(s: Source, lines: [Line], titles: bool) -> Vec<Node> {
+    let t = Tree { done: [], open: [], styles: [] }
+    let i: u64 = 0
+    while i < lines.len() { i = block(s, lines, i, titles, mut t) }
+    close_to(mut t, 0)
+    let Tree { done, .. } = move t
+    done
+}
+
+priv fn skip_blank(lines: [Line], start: u64) -> u64 {
+    let i = start
+    while i < lines.len() && empty(lines[i]) { i += 1 }
+    i
+}
+
+/// Reads one block at line `i` and returns the line after it.
+priv fn block(s: Source, lines: [Line], i: u64, titles: bool, mut t: Tree) -> u64 {
+    let l = lines[i]
+    match starts(s, l) {
+        .Blank => i + 1,
+        .Indent => {
+            let c = cut(s, lines, i, CutOptions {})
+            add_all(mut t, quotes(s, c.lines))
+            if !c.blank { add(mut t, unindent_note(s, lines, c.next, "Block quote")) }
+            c.next
+        }
+        .Bullet { .. } => bullets(s, lines, i, mut t),
+        .Number { .. } => numbers(s, lines, i, titles, mut t),
+        .Field { .. } => fields(s, lines, i, mut t),
+        .Option { .. } => options(s, lines, i, titles, mut t),
+        .Doctest => {
+            let end = i
+            while end < lines.len() && !empty(lines[end]) { end += 1 }
+            let text = joined(s, lines[i..end])
+            add(mut t, Node.leaf(.Leaf, text.clone(), text))
+            end
+        }
+        .Bar { .. } => bars(s, lines, i, mut t),
+        .Grid => grid_table(s, lines, i, mut t),
+        .Simple => simple_table(s, lines, i, mut t),
+        .Explicit { .. } | .Anonymous { .. } => {
+            let at = i
+            let blank = true
+            loop {
+                let is_markup = at < lines.len() && match starts(s, lines[at]) {
+                    .Explicit { .. } | .Anonymous { .. } => true,
+                    _ => false,
+                }
+                if !is_markup { break }
+                let (next, ended) = explicit(s, lines, at, mut t)
+                at = next
+                blank = ended
+            }
+            if !blank { add(mut t, unindent_note(s, lines, at, "Explicit markup")) }
+            at
+        }
+        .Rule => if titles { overline(s, lines, i, mut t) } else {
+            let rule = view_of(s, l)
+            if rule == "::" { return text_block(s, lines, i, titles, mut t) }
+            if rule.len() < 4 {
+                add(mut t, Node.message(s.path, l.n, .Info, "Unexpected possible title overline or transition.\nTreating it as ordinary text because it's so short."))
+                return text_block(s, lines, i, titles, mut t)
+            }
+            add(mut t, Node.complaint(s.path, l.n, .Error, "Unexpected section title or transition.", rule.to_owned()))
+            i + 1
+        },
+        .Text => text_block(s, lines, i, titles, mut t),
+    }
+}
+
+/// Block quotes, each with an optional line that says who it is from.
+priv fn quotes(s: Source, lines: [Line]) -> Vec<Node> {
+    let out: Vec<Node> = []
+    let rest = lines.to_vec()
+    while rest.len() > 0 {
+        let raw = joined(s, rest)
+        let split_at = rest.len()
+        let end = rest.len()
+        let blank_before = false
+        let seen = false
+        for i in 0..rest.len() {
+            if empty(rest[i]) { blank_before = true; continue }
+            if seen && blank_before && is_attribution(view_of(s, rest[i])) {
+                let e = i + 1
+                let indent: Option<u64> = .None
+                let good = true
+                while e < rest.len() && !empty(rest[e]) {
+                    let n = spaces(s, rest[e])
+                    if indent is .Some(k) { if k != n { good = false; break } } else { indent = .Some(n) }
+                    e += 1
+                }
+                if good { split_at = i; end = e; break }
+            }
+            seen = true
+            blank_before = false
+        }
+        let notes: Vec<Node> = []
+        let kids = blocks(s, rest.view_of()[..split_at], false)
+        if split_at < rest.len() {
+            let words: Vec<str> = []
+            for k in split_at..end {
+                let w = view_of(s, rest[k])
+                let from = if k == split_at { attribution_start(w) } else { spaces(s, rest[k]) }
+                words.push(w[from..].clone())
+            }
+            let text = std.text.join(words, "\n")
+            kids.push(Node.leaf(.Leaf, text.clone(), inline_text(s.path, rest[split_at].n, text, mut notes)))
+        }
+        out.push(Node.group(raw, kids))
+        out.append_move(notes)
+        let from = skip_blank(rest, end)
+        rest = rest.view_of()[from..].to_vec()
+    }
+    out
+}
+
+priv fn attribution_start(t: str) -> u64 {
+    let i: u64 = if t.starts_with("\u{2014}") { 3 } else if t.starts_with("---") { 3 } else { 2 }
+    while i < t.len() && t.byte(i) == ' ' { i += 1 }
+    i
+}
+
+priv fn is_attribution(t: str) -> bool {
+    let dashes: u64 = 0
+    while dashes < t.len() && t.byte(dashes) == '-' { dashes += 1 }
+    (dashes == 2 || dashes == 3 || t.starts_with("\u{2014}")) && attribution_start(t) < t.len()
+}
+
+// Lists.
+
+/// A list item whose marker ends at byte `end`, and `columns` is how wide that is.
+priv fn item(s: Source, lines: [Line], i: u64, end: u64, columns: u64) -> (Node, u64, bool) {
+    let has_text = lines[i].a + end < lines[i].b
+    let c = cut(s, lines, i, CutOptions { first: .Some(end), indent: if has_text { .Some(columns) } else { .None } })
+    (Node.group(joined(s, c.lines), blocks(s, c.lines, false)), c.next, c.blank)
+}
+
+priv fn bullets(s: Source, lines: [Line], i: u64, mut t: Tree) -> u64 {
+    let mark = blmcp.chars.at(view_of(s, lines[i]), 0)
+    let items: Vec<Node> = []
+    let at = i
+    let blank = true
+    loop {
+        let k = skip_blank(lines, at)
+        if k >= lines.len() { at = k; break }
+        let w = view_of(s, lines[k])
+        let end = bullet_end(w) ?? 0
+        if end == 0 || blmcp.chars.at(w, 0) != mark { at = k; break }
+        let (n, next, ended) = item(s, lines, k, end, end - blmcp.chars.next(w, 0) + 1)
+        items.push(n)
+        at = next
+        blank = ended
+    }
+    add(mut t, Node { kind: .Bullets, raw: "", text: "", kids: items })
+    if !blank { add(mut t, unindent_note(s, lines, at, "Bullet list")) }
+    at
+}
+
+priv fn numbers(s: Source, lines: [Line], i: u64, titles: bool, mut t: Tree) -> u64 {
+    let w = view_of(s, lines[i])
+    let .Some(first) = numbering(w) else { return text_block(s, lines, i, titles, mut t) }
+    let q = sequence_of(w[first.from..first.to], .None)
+    let ordinal = ordinal_of(w[first.from..first.to], q)
+    if !is_numbered_item(s, lines, i, ordinal, q, first.format) { return text_block(s, lines, i, titles, mut t) }
+    let last = ordinal ?? 1
+    let auto = q == .Auto
+    let (n, next, blank) = item(s, lines, i, first.end, first.end)
+    let items: Vec<Node> = [n]
+    let at = next
+    // A list that starts with `#` counts in digits.
+    let kind: Sequence = if auto { .Arabic } else { q }
+    loop {
+        let k = skip_blank(lines, at)
+        at = k
+        if k >= lines.len() { break }
+        if !(starts(s, lines[k]) is .Number { .. }) { break }
+        let word = view_of(s, lines[k])
+        let .Some(x) = numbering(word) else { break }
+        let r = sequence_of(word[x.from..x.to], .Some(kind))
+        let m = ordinal_of(word[x.from..x.to], r)
+        if x.format != first.format { break }
+        if r != .Auto && (r != kind || auto || m != .Some(last + 1)) { break }
+        if !is_numbered_item(s, lines, k, m, r, x.format) { break }
+        if r == .Auto { auto = true }
+        let (kid, after, ended) = item(s, lines, k, x.end, x.end)
+        items.push(kid)
+        at = after
+        blank = ended
+        last = m ?? last
+    }
+    add(mut t, Node.group("", items))
+    let start = ordinal ?? 1
+    if start != 1 {
+        add(mut t, Node.message(s.path, lines[i].n, .Info, "Enumerated list start value not ordinal-1: \"${w[first.from..first.to]}\" (ordinal $start)"))
+    }
+    if !blank { add(mut t, unindent_note(s, lines, at, "Enumerated list")) }
+    at
+}
+
+priv fn fields(s: Source, lines: [Line], i: u64, mut t: Tree) -> u64 {
+    let out: Vec<Node> = []
+    let at = i
+    let blank = true
+    loop {
+        let k = skip_blank(lines, at)
+        at = k
+        if k >= lines.len() || spaces(s, lines[k]) > 0 { break }
+        let w = view_of(s, lines[k])
+        let .Some(end) = field_end(w) else { break }
+        let colon = end - 1
+        while w.byte(colon) != ':' { colon -= 1 }
+        let name = blmcp.chars.own(w[1..colon])
+        let c = cut(s, lines, k, CutOptions { first: .Some(end) })
+        let body: Vec<Node> = []
+        let visible = inline_text(s.path, lines[k].n, name, mut body)
+        body.append_move(blocks(s, c.lines, false))
+        out.push(Node { kind: .Field, raw: "", text: "", kids: [Node.leaf(.Leaf, name, visible), Node.group("", body)] })
+        at = c.next
+        blank = c.blank
+    }
+    add(mut t, Node { kind: .FieldList, raw: "", text: "", kids: out })
+    if !blank { add(mut t, unindent_note(s, lines, at, "Field list")) }
+    at
+}
+
+priv fn options(s: Source, lines: [Line], i: u64, titles: bool, mut t: Tree) -> u64 {
+    let out: Vec<Node> = []
+    let at = i
+    let blank = true
+    loop {
+        let k = skip_blank(lines, at)
+        if k >= lines.len() { at = k; break }
+        let .Option { end } = starts(s, lines[k]) else { at = k; break }
+        let c = cut(s, lines, k, CutOptions { first: .Some(end) })
+        if c.lines.len() == 0 {
+            // Without a description it is text.
+            if out.len() == 0 { return text_block(s, lines, k, titles, mut t) }
+            at = k
+            break
+        }
+        let names = std.text.join(blmcp.chars.words(view_of(s, lines[k])[..end]), " ")
+        let about = Node.group(joined(s, c.lines), blocks(s, c.lines, false))
+        out.push(Node { kind: .OptionItem, raw: "", text: "", kids: [Node.leaf(.Leaf, "", names), about] })
+        at = c.next
+        blank = c.blank
+    }
+    add(mut t, Node.group("", out))
+    if !blank { add(mut t, unindent_note(s, lines, at, "Option list")) }
+    at
+}
+
+/// Lines that start with `|`.
+priv fn bars(s: Source, lines: [Line], i: u64, mut t: Tree) -> u64 {
+    let out: Vec<Node> = []
+    let notes: Vec<Node> = []
+    let at = i
+    let blank = true
+    while at < lines.len() {
+        let .Bar { end } = starts(s, lines[at]) else { break }
+        let c = cut(s, lines, at, CutOptions { first: .Some(end), until_blank: true })
+        let raw = joined(s, c.lines)
+        let text = inline_text(s.path, lines[at].n, raw, mut notes)
+        out.push(Node.leaf(.Leaf, raw, text))
+        at = c.next
+        blank = c.blank
+        if blank { break }
+    }
+    add(mut t, Node.group("", out))
+    add_all(mut t, notes)
+    if !blank {
+        let n = lines[at - 1].n + 1
+        add(mut t, Node.message(s.path, n, .Warning, "Line block ends without a blank line."))
+    }
+    at
+}
+
+priv fn definition_item(s: Source, lines: [Line], i: u64) -> (Node, u64, bool) {
+    let c = cut(s, lines, i + 1, CutOptions {})
+    let term = view_of(s, lines[i]).to_owned()
+    let raw = term.clone()
+    if c.lines.len() > 0 {
+        raw.push("\n")
+        raw.push(joined(s, c.lines))
+    }
+    let body: Vec<Node> = []
+    let kids: Vec<Node> = []
+    let name = ""
+    // `term : kind` has a part for each.
+    for piece in inline(s.path, lines[i].n, term, mut body) {
+        if piece.markup { name.push(piece.text); continue }
+        let done: u64 = 0
+        while (try piece.text.find_from(" : ", done)).ok() is .Some(at) {
+            let end = at
+            while end > done && piece.text.byte(end - 1) == ' ' { end -= 1 }
+            name.push(piece.text[done..end])
+            let part = std.mem.replace(mut name, "")
+            kids.push(Node.leaf(.Leaf, part.clone(), part))
+            done = at + 3
+            while done < piece.text.len() && piece.text.byte(done) == ' ' { done += 1 }
+        }
+        name.push(piece.text[done..])
+    }
+    kids.push(Node.leaf(.Leaf, name.clone(), name))
+    if term.ends_with("::") {
+        body.push(Node.message(s.path, lines[i].n + 1, .Info, "Blank line missing before literal block (after the \"::\")? Interpreted as a definition list item."))
+    }
+    body.append_move(blocks(s, c.lines, false))
+    kids.push(Node.group("", body))
+    (Node.group(raw, kids), c.next, c.blank)
+}
+
+priv fn definitions_list(s: Source, lines: [Line], i: u64, mut t: Tree) -> u64 {
+    let (first, at, blank) = definition_item(s, lines, i)
+    let out: Vec<Node> = [first]
+    loop {
+        at = skip_blank(lines, at)
+        if at + 1 >= lines.len() || starts(s, lines[at]) != .Text || spaces(s, lines[at + 1]) == 0 { break }
+        let (n, next, ended) = definition_item(s, lines, at)
+        out.push(n)
+        at = next
+        blank = ended
+    }
+    add(mut t, Node.group("", out))
+    if !blank { add(mut t, unindent_note(s, lines, at, "Definition list")) }
+    at
+}
+
+// Text, titles and literal blocks.
+
+/// Adds a paragraph. Answers whether it ended with `::`, so a literal block follows.
+priv fn paragraph(s: Source, lines: [Line], mut t: Tree) -> bool {
+    let all = joined(s, lines)
+    let data = blmcp.chars.own(all[..blmcp.chars.trim_end(all)])
+    let n = data.len()
+    let literal = false
+    let shown = blmcp.chars.own(data)
+    if data.ends_with("::") {
+        let slashes: u64 = 0
+        while slashes + 2 < n && data.byte(n - 3 - slashes) == '\\' { slashes += 1 }
+        if slashes % 2 == 0 {
+            literal = true
+            if n == 2 { return true }
+            let c = data.byte(n - 3)
+            if c == ' ' || c == '\n' {
+                shown = blmcp.chars.own(data[..n - 3])
+                shown = blmcp.chars.own(shown[..blmcp.chars.trim_end(shown)])
+            } else {
+                shown = blmcp.chars.own(data[..n - 1])
+            }
+        }
+    }
+    let notes: Vec<Node> = []
+    let text = inline_text(s.path, lines[0].n, shown, mut notes)
+    add(mut t, Node.leaf(.Paragraph, data, text))
+    add_all(mut t, notes)
+    literal
+}
+
+priv fn text_block(s: Source, lines: [Line], i: u64, titles: bool, mut t: Tree) -> u64 {
+    let j = i + 1
+    if j >= lines.len() || empty(lines[j]) {
+        return if paragraph(s, lines[i..j], mut t) { literal_block(s, lines, j, mut t) } else { j }
+    }
+    let next = view_of(s, lines[j])
+    if next.byte(0) == ' ' { return definitions_list(s, lines, i, mut t) }
+    if is_rule(next) {
+        let title = view_of(s, lines[i])
+        let short = blmcp.chars.width(title) > next.len()
+        if !(short && next.len() < 4) {
+            let source = "$title\n$next"
+            let notes: Vec<Node> = []
+            if short { notes.push(Node.complaint(s.path, lines[j].n, .Warning, "Title underline too short.", source.clone())) }
+            if titles {
+                section(s, mut t, title, next[..1], lines[i].n, source, notes)
+            } else {
+                add_all(mut t, notes)
+                add(mut t, Node.complaint(s.path, lines[j].n, .Error, "Unexpected section title.", source))
+            }
+            return j + 1
+        }
+        if titles {
+            add(mut t, Node.message(s.path, lines[j].n, .Info, "Possible title underline, too short for the title.\nTreating it as ordinary text because it's so short."))
+        }
+    }
+    let end = j
+    while end < lines.len() && !empty(lines[end]) && spaces(s, lines[end]) == 0 { end += 1 }
+    let literal = paragraph(s, lines[i..end], mut t)
+    if end < lines.len() && !empty(lines[end]) {
+        add(mut t, Node.message(s.path, lines[end].n, .Error, "Unexpected indentation."))
+    }
+    if literal { literal_block(s, lines, end, mut t) } else { end }
+}
+
+priv fn literal_block(s: Source, lines: [Line], i: u64, mut t: Tree) -> u64 {
+    let c = cut(s, lines, i, CutOptions {})
+    trim_bottom(mut c.lines)
+    if c.lines.len() > 0 {
+        let text = joined(s, c.lines)
+        add(mut t, Node.leaf(.Leaf, text.clone(), text))
+        if !c.blank { add(mut t, unindent_note(s, lines, c.next, "Literal block")) }
+        return c.next
+    }
+    // Without an indent, every line has to start with the same punctuation.
+    let k = skip_blank(lines, i)
+    let quote: u8 = if k < lines.len() { view_of(s, lines[k]).byte(0) } else { 0 }
+    if quote <= 32 || quote >= 127 || std.text.is_ascii_alnum(quote) {
+        let n = if k < lines.len() { lines[k].n } else if lines.len() > 0 { lines[lines.len() - 1].n + 1 } else { 1 }
+        add(mut t, Node.message(s.path, n, .Warning, "Literal block expected; none found."))
+        return k
+    }
+    let end = k
+    while end < lines.len() && !empty(lines[end]) && view_of(s, lines[end]).byte(0) == quote { end += 1 }
+    let text = joined(s, lines[k..end])
+    add(mut t, Node.leaf(.Leaf, text.clone(), text))
+    if end < lines.len() && !empty(lines[end]) {
+        let why = if spaces(s, lines[end]) > 0 { "Unexpected indentation." } else { "Inconsistent literal block quoting." }
+        add(mut t, Node.message(s.path, lines[end].n, .Error, why))
+    }
+    end
+}
+
+priv fn section(s: Source, mut t: Tree, title: str, style: str, line: u64, source: str, move notes: Vec<Node>) {
+    let old = t.open.len()
+    let new = t.styles.len() + 1
+    for i in 0..t.styles.len() {
+        if t.styles[i] == style { new = i + 1; break }
+    }
+    if new > old + 1 {
+        let known: Vec<str> = []
+        for x in t.styles { known.push(if x.len() == 2 { "${x[..1]}/${x[1..]}" } else { x.clone() }) }
+        let n = Node.complaint(s.path, line, .Error, "Inconsistent title style: skip from level $old to $new.", source.clone())
+        n.kids.push(Node.leaf(.Leaf, "", "Established title styles: ${std.text.join(known, " ")}"))
+        add(mut t, n)
+        return
+    }
+    close_to(mut t, new - 1)
+    if new > t.styles.len() { t.styles.push(blmcp.chars.own(style)) }
+    let more: Vec<Node> = []
+    let text = inline_text(s.path, line, title, mut more)
+    let kids: Vec<Node> = [Node.leaf(.Title, blmcp.chars.own(title), text)]
+    kids.append_move(notes)
+    kids.append_move(more)
+    t.open.push(Node { kind: .Section, raw: "", text: "", kids })
+}
+
+/// A line of punctuation: a transition, or the line above a title.
+priv fn overline(s: Source, lines: [Line], i: u64, mut t: Tree) -> u64 {
+    let over = view_of(s, lines[i])
+    let short = over.len() < 4
+    let n = lines[i].n
+    if i + 1 >= lines.len() || empty(lines[i + 1]) {
+        if short { return text_block(s, lines, i, true, mut t) }
+        add(mut t, Node.leaf(.Leaf, over.to_owned(), ""))
+        return i + 1
+    }
+    let title = view_of(s, lines[i + 1])
+    let under: str = if i + 2 < lines.len() { view_of(s, lines[i + 2]).to_owned() } else { "" }
+    let source = "$over\n$title\n$under"
+    let wrong: str = if title.byte(0) != ' ' && is_rule(title) {
+        source = "$over\n$title"
+        "Invalid section title or transition marker."
+    } else if i + 2 >= lines.len() {
+        source = "$over\n$title"
+        "Incomplete section title."
+    } else if under.len() == 0 || !is_rule(under) {
+        "Missing matching underline for section title overline."
+    } else if under != over {
+        "Title overline & underline mismatch."
+    } else {
+        ""
+    }
+    let narrow = blmcp.chars.width(title) > over.len()
+    if (wrong.len() > 0 || narrow) && short {
+        add(mut t, Node.message(s.path, n, .Info, "Possible incomplete section title.\nTreating the overline as ordinary text because it's so short."))
+        return text_block(s, lines, i, true, mut t)
+    }
+    if wrong.len() > 0 {
+        let used: u64 = if wrong.starts_with("Inv") || wrong.starts_with("Inc") { 2 } else { 3 }
+        add(mut t, Node.complaint(s.path, n, .Error, wrong, source))
+        return i + used
+    }
+    let notes: Vec<Node> = []
+    if narrow { notes.push(Node.complaint(s.path, n, .Warning, "Title overline too short.", source.clone())) }
+    section(s, mut t, blmcp.chars.trim(title), "${over[..1]}${under[..1]}", n + 1, source, notes)
+    i + 3
+}

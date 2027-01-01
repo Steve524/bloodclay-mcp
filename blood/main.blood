@@ -1,0 +1,95 @@
+// SPDX-FileCopyrightText: 2026 Blender Authors
+//
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// port-of: mcp/blmcp/__init__.py@91273ca4a579455bb4e153f7f36a4211337bb374
+// port-of: mcp/blmcp/__main__.py@5cab795ae7b92b1c38d6bf4c41f1e9f01ad6e7e7
+
+// MCP server for Blender. It answers an AI agent's requests, and passes the work on to Blender.
+
+namespace blmcp
+
+/// Finds upstream's `blmcp` folder: beside this program, or in the repository that it was built in.
+priv fn find_root() -> Option<str> needs { std.sys.Fs, std.sys.Process } {
+    let folder = blmcp.docs.parent(std.sys.Process.self_path() catch { std.sys.IoError { .. } => return .None }) ?? "."
+    for _ in 0..4 {
+        for name in ["blmcp", "mcp/blmcp"] {
+            let root = blmcp.docs.normal(blmcp.docs.join(folder, name))
+            if std.sys.Fs.exists(blmcp.docs.join(root, "data")) ?? false { return .Some(root) }
+        }
+        folder = blmcp.docs.parent(folder) catch { NotFound {} => return .None }
+    }
+    .None
+}
+
+priv fn serve_stdio(mut server: blmcp.protocol.Server)
+    needs { std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Fs, std.sys.Stdio }
+    fails { std.sys.IoError }
+{
+    let input = std.bytes.Bytes.new()
+    let open = true
+    while open {
+        let from = input.len()
+        open = std.sys.Stdio.read_in(mut input)? > 0
+        // One message per line. The last one may have no line end.
+        let start: u64 = 0
+        let at = from
+        loop {
+            let end = std.bytes.find_byte(input, at, input.len(), '\n')
+            if end >= input.len() && (open || start >= input.len()) { break }
+            let line = std.text.from_utf8_lossy(input.view_of()[start..end])
+            if server.answer(line) is .Some(reply) {
+                let out = std.bytes.Bytes.with_capacity(reply.len() + 1)
+                out.push_str(reply)
+                out.push_byte('\n')
+                if !std.sys.Stdio.write_out_or_broken_pipe(out)? { return }
+            }
+            start = end + 1
+            at = start
+            if start >= input.len() { break }
+        }
+        let rest = if start < input.len() { input.view_of()[start..].to_vec() } else { [] }
+        input.clear()
+        input.push_bytes(rest)
+    }
+}
+
+/// MCP server for Blender.
+@derive(cli.Command)
+@cli.Command(name: "blender-mcp", version: "1.0.2+blood")
+struct Options {
+    /// Transport protocol: stdio or http.
+    @cli.Command(short: "t", default: "stdio")
+    transport: str
+    /// Host to bind to for HTTP.
+    @cli.Command(default: "127.0.0.1")
+    host: str
+    /// Port to bind to for HTTP.
+    @cli.Command(short: "p", default: "8000")
+    port: u16
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } { cli.run<Options> { o => run(o) } }
+}
+
+priv fn run(o: Options) -> u8
+    needs { std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Fs, std.sys.Stdio, std.sys.Clock }
+{
+    if o.transport != "stdio" && o.transport != "http" {
+        std.sys.Stdio.eprintln("blender-mcp: --transport is stdio or http, not ${o.transport}")
+        return 2
+    }
+    let .Some(root) = find_root() else {
+        std.sys.Stdio.eprintln("The `blmcp` folder isn't beside this program. It has the docs and the code for Blender.")
+        return 1
+    }
+    try {
+        let server = blmcp.protocol.Server.new(root)?
+        if o.transport == "http" { blmcp.web.serve(server, o.host, o.port)? } else { serve_stdio(mut server)? }
+        0
+    } catch {
+        blmcp.protocol.BadPrompts { message } => { std.sys.Stdio.eprintln(message); 1 }
+        std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("$path: ${kind.message()}"); 1 }
+    }
+}

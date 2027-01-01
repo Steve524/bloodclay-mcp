@@ -1,0 +1,100 @@
+// SPDX-FileCopyrightText: 2026 Blender Authors
+//
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// `--transport http`: the same answers over HTTP, for clients that run in a browser, such as llama.cpp's.
+// Like in the Python server there are no sessions, and pages from any address may connect.
+
+namespace blmcp.web
+
+const MAX_BODY: u64 = 16_777_216
+const EVENTS: str = "text/event-stream"
+
+priv fn problem(status: u16, code: i64, message: str) -> http.Response {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"jsonrpc\":\"2.0\",\"id\":\"server-error\",\"error\":{\"code\":$code,\"message\":")
+    blmcp.json.push_text(mut out, message)
+    out.push_str("}}")
+    http.Response.text(status, std.text.from_utf8_lossy(out)).with_content_type("application/json")
+}
+
+priv fn cors(req: http.Request, move r: http.Response) -> http.Response {
+    let out = r.with_header("Vary", "Origin")
+    if req.header("origin").is_some() { out.with_header("Access-Control-Allow-Origin", "*") } else { out }
+}
+
+/// What a browser asks before it sends the real request.
+priv fn preflight(req: http.Request) -> http.Response {
+    let r = http.Response.text(200, "OK")
+        .with_header("Access-Control-Allow-Methods", "DELETE, GET, HEAD, OPTIONS, PATCH, POST, PUT, QUERY")
+        .with_header("Access-Control-Max-Age", "600")
+    if req.header("access-control-request-headers") is .Some(h) { r.with_header("Access-Control-Allow-Headers", h) } else { r }
+}
+
+/// Why a request can't be answered, if it can't.
+priv fn refusal(req: http.Request) -> Option<http.Response> {
+    let accept = std.text.ascii_lower_str(req.header("accept") ?? "")
+    if !(accept.contains("application/json") && accept.contains(EVENTS)) {
+        return .Some(problem(406, -32600, "Not Acceptable: Client must accept both application/json and text/event-stream"))
+    }
+    if !std.text.ascii_lower_str(req.header("content-type") ?? "").starts_with("application/json") {
+        return .Some(http.Response.text(400, "Invalid Content-Type header"))
+    }
+    if req.header("mcp-protocol-version") is .Some(v) && !blmcp.protocol.is_known(v) {
+        return .Some(problem(400, -32600, "Bad Request: Unsupported protocol version: $v. Supported versions: ${blmcp.protocol.known()}"))
+    }
+    .None
+}
+
+priv fn keep(move server: blmcp.protocol.Server) -> std.sync.Shared<std.sync.Mutex<Option<blmcp.protocol.Server>>> {
+    let some: Option<blmcp.protocol.Server> = .Some(server)
+    std.sync.Shared.new_mutex(some)
+}
+
+layer App(move server: blmcp.protocol.Server): http.App
+    needs { std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Fs, std.sys.Stdio }
+{
+    /// Taken out while it answers. Requests are answered one at a time, so it is always back for the next one.
+    let kept: std.sync.Shared<std.sync.Mutex<Option<blmcp.protocol.Server>>> = keep(move server)
+
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { b.add(.Post, "/", 0)? }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        let method = req.method()
+        if method is .Options && req.header("access-control-request-method").is_some() { return cors(req, preflight(req)) }
+        if std.text.from_utf8_lossy(req.path()) != "/" { return cors(req, http.Response.text(404, "Not Found")) }
+        // The Python server keeps a GET open for messages that it never sends. Clients know this answer too.
+        if !(method is .Post) { return cors(req, problem(405, -32600, "Method Not Allowed").with_header("Allow", "POST")) }
+        if refusal(req) is .Some(r) { return cors(req, r) }
+        let message = std.text.from_utf8_lossy(req.body_bytes())
+        if (try blmcp.json.parse(message)).is_err() { return cors(req, problem(400, -32700, "Parse error: this isn't JSON")) }
+        let .Some(s) = std.sync.Shared.with_mutex(kept, { mut k => std.mem.replace(mut k, .None) }) else {
+            return cors(req, http.Response.status(503))
+        }
+        s.ready = true
+        let answer = s.answer(message)
+        std.sync.Shared.with_mutex(kept, { mut k => k = .Some(s) })
+        let .Some(text) = answer else { return cors(req, http.Response.empty(202)) }
+        if text == blmcp.protocol.UNREADABLE { return cors(req, problem(400, -32602, "Validation error: this isn't a JSON-RPC message")) }
+        cors(req, http.Response.text(200, "event: message\r\ndata: $text\r\n\r\n").with_content_type(EVENTS).with_header("Cache-Control", "no-cache, no-transform"))
+    }
+}
+
+pub fn serve(move server: blmcp.protocol.Server, host: str, port: u16)
+    needs { std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Fs, std.sys.Stdio, std.sys.Clock }
+    fails { std.sys.IoError }
+{
+    let address: Option<std.sys.Ipv4Addr> = .None
+    for ip in std.sys.Dns.resolve(host) ?? [] {
+        if (try std.sys.SocketAddr.parse_ip(ip, port)).ok() is .Some(.V4 { ip, .. }) { address = .Some(ip); break }
+    }
+    let .Some(ip) = address else { fail std.sys.IoError { kind: .NotFound, path: host.clone() } }
+    std.sys.Stdio.eprintln("blender-mcp on http://$host:$port")
+    let options = http.ServeOptions { addr: ip.bits(), config: http.Config { max_body: MAX_BODY } }
+    provide { App(move server) } {
+        http.serve_with(port, options, { _ => .Continue }) catch {
+            std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path },
+            _ => std.sys.Stdio.eprintln("blender-mcp: two routes are the same")
+        }
+    }
+}

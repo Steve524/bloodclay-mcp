@@ -1,0 +1,306 @@
+// SPDX-FileCopyrightText: 2026 Blender Authors
+//
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// port-of: mcp/blmcp/tools/get_python_api_docs.py@4d599e5b6c7518ef50142f3e6b15d19c2fa33806
+
+// Looks up one name in the bundled Python API files.
+
+namespace blmcp.api_docs
+
+/// Longer files are answered with a list of what they define.
+const MAX_CHARS: u64 = 32768
+
+priv struct Folder {
+    path: str
+    /// The names of its `.rst` files, without the ending. Sorted.
+    stems: Vec<str>
+}
+
+priv fn open_folder(path: str) -> Folder needs { std.sys.Fs } fails { std.sys.IoError } {
+    let stems: Vec<str> = []
+    for e in std.sys.Fs.list(path)? {
+        if e.name.ends_with(".rst") { stems.push(e.name[..e.name.len() - 4].clone()) }
+    }
+    stems.sort()
+    Folder { path: blmcp.chars.own(path), stems }
+}
+
+/// The path of a file in the folder. `None` if there is none, or if `name` leads out of the folder.
+priv fn inside(root: str, name: str) -> Option<str> needs { std.sys.Fs } {
+    if name.contains("\0") { return .None }
+    let path = blmcp.docs.normal(blmcp.docs.join(root, name))
+    if !std.path.is_under_in(std.path.host_flavor(), path, root) { return .None }
+    let st = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => return .None }
+    if st.kind is .File { .Some(path) } else { .None }
+}
+
+priv fn dots(s: str) -> u64 { s.count(".") }
+
+/// `bpy.app` is a direct child of `bpy`, and `bpy.app.handlers` isn't.
+priv fn children(f: Folder, name: str) -> Vec<str> {
+    let start = "$name."
+    let out: Vec<str> = []
+    for s in f.stems { if s.starts_with(start) && dots(s) == dots(start) { out.push(s.clone()) } }
+    out
+}
+
+/// Names that have `name` as one of their parts, without those inside another one.
+priv fn containing(f: Folder, name: str) -> Vec<str> {
+    let all: Vec<str> = []
+    for s in f.stems { if s.split(".").contains(name) { all.push(s.clone()) } }
+    let out: Vec<str> = []
+    for s in all {
+        let covered = false
+        for t in all { if s.starts_with("$t.") { covered = true; break } }
+        if !covered { out.push(s.clone()) }
+    }
+    out.sort()
+    out
+}
+
+/// The modules. Pages such as `info_overview` aren't ones.
+priv fn modules(f: Folder) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for s in f.stems {
+        let first = blmcp.chars.own(s[..s.find(".") ?? s.len()])
+        if out.contains(first) { continue }
+        if first != s { out.push(first); continue }
+        if f.stems.any({ t => t.starts_with("$first.") }) { out.push(first); continue }
+        let text = blmcp.docs.read(blmcp.docs.join(f.path, "$first.rst")) catch { std.sys.IoError { .. } => continue }
+        let head = text[..text.floor_char_boundary(std.num.min(text.len(), 4096))]
+        if head.starts_with(".. module::") || head.contains("\n.. module::") { out.push(first) }
+    }
+    out.sort()
+    out
+}
+
+// `difflib.SequenceMatcher.ratio`, which ranks near misses.
+
+priv fn matching(a: [u32], b: [u32]) -> u64 {
+    if a.len() == 0 || b.len() == 0 { return 0 }
+    let best: u64 = 0
+    let at_a: u64 = 0
+    let at_b: u64 = 0
+    let row = Vec.filled<u64>(b.len() + 1, 0)
+    for i in 0..a.len() {
+        let diagonal: u64 = 0
+        for j in 0..b.len() {
+            let n = if a[i] == b[j] { diagonal + 1 } else { 0 }
+            diagonal = row[j + 1]
+            row[j + 1] = n
+            if n > best { best = n; at_a = i + 1 - n; at_b = j + 1 - n }
+        }
+    }
+    if best == 0 { return 0 }
+    best + matching(a[..at_a], b[..at_b]) + matching(a[at_a + best..], b[at_b + best..])
+}
+
+priv fn letters(s: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for c in s.chars() {
+        let u: u32 = c
+        out.push(u)
+    }
+    out
+}
+
+/// Names whose last part has every letter of `tail`, the most similar first.
+priv fn near(names: Vec<str>, tail: str) -> Vec<str> {
+    let want = letters(tail)
+    let scored: Vec<(f64, str)> = []
+    for name in names {
+        let from = if (try name.rfind(".")).ok() is .Some(i) { i + 1 } else { 0u64 }
+        let last = letters(name[from..])
+        if !want.all({ c => last.contains(c) }) { continue }
+        let ratio = 2.0 * matching(want, last).to_f64() / (want.len() + last.len()).to_f64()
+        scored.push((ratio, name.clone()))
+    }
+    scored.sort_by { a, b => if a.0 > b.0 { .Less } else if a.0 < b.0 { .Greater } else { std.text.cmp(a.1, b.1) } }
+    let out: Vec<str> = []
+    for (_, name) in scored { out.push(name.clone()) }
+    out
+}
+
+// Examples, which files name with `.. literalinclude::`.
+
+const INCLUDE: str = ".. literalinclude::"
+
+struct Example {
+    name: str
+    text: str
+}
+
+/// The `:lines:` option of the directive whose options start at `start`.
+priv fn lines_option(text: str, start: u64) -> Option<str> {
+    let at = start
+    while at < text.len() {
+        let end = text.find_from("\n", at) ?? text.len()
+        let l = blmcp.chars.own(blmcp.chars.trim(text[at..end]))
+        if !l.starts_with(":") { return .None }
+        if l.starts_with(":lines:") { return .Some(blmcp.chars.own(blmcp.chars.trim(l[7..]))) }
+        at = end + 1
+    }
+    .None
+}
+
+/// Lines like `1-3, 7, 9-`. A part that isn't a number is skipped.
+priv fn pick_lines(text: str, spec: str) -> str {
+    let all: Vec<str> = []
+    let at: u64 = 0
+    while at < text.len() {
+        let end = if (try text.find_from("\n", at)).ok() is .Some(i) { i + 1 } else { text.len() }
+        all.push(blmcp.chars.own(text[at..end]))
+        at = end
+    }
+    let out = ""
+    for piece in spec.split(",") {
+        let p = blmcp.chars.own(blmcp.chars.trim(piece))
+        if p.len() == 0 { continue }
+        let dash = p.find("-") ?? p.len()
+        let low = blmcp.chars.own(blmcp.chars.trim(p[..dash]))
+        let high: str = if dash < p.len() { blmcp.chars.own(blmcp.chars.trim(p[dash + 1..])) } else { low.clone() }
+        let from = if low.len() == 0 { 1u64 } else { std.num.parse_u64(low) catch { std.Malformed { .. } | std.Overflow {} => continue } }
+        let to = if high.len() == 0 { all.len() } else { std.num.parse_u64(high) catch { std.Malformed { .. } | std.Overflow {} => continue } }
+        let first = if from > 0 { from - 1 } else { 0 }
+        for i in first..std.num.max(first, std.num.min(to, all.len())) { out.push(all[i]) }
+    }
+    out
+}
+
+priv fn examples(text: str, root: str) -> Vec<Example> needs { std.sys.Fs } {
+    let out: Vec<Example> = []
+    let seen: Vec<str> = []
+    let at: u64 = 0
+    while (try text.find_from(INCLUDE, at)).ok() is .Some(i) {
+        let start = if (try text[..i].rfind("\n")).ok() is .Some(n) { n + 1 } else { 0 }
+        let end = text.find_from("\n", i) ?? text.len()
+        at = end + 1
+        let words = blmcp.chars.words(text[i + INCLUDE.len()..end])
+        if blmcp.chars.is_blank(text[start..i]) && words.len() > 0 {
+            let name = blmcp.chars.own(if words[0].starts_with("./") { words[0][2..] } else { words[0][0..] })
+            let lines = lines_option(text, end + 1)
+            if inside(root, name) is .Some(path) {
+                let key = "$path\n${lines ?? "\n"}"
+                if !seen.contains(key) {
+                    seen.push(key)
+                    if (try blmcp.docs.read(path)).ok() is .Some(whole) {
+                        let used = if lines is .Some(spec) { pick_lines(whole, spec) } else { whole.clone() }
+                        out.push(Example { name, text: used })
+                    }
+                }
+            }
+        }
+        if at > text.len() { break }
+    }
+    out
+}
+
+// Answers.
+
+priv fn start(kind: str, found: bool, name: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"kind\":\"$kind\",\"found\":$found,\"identifier\":")
+    blmcp.json.push_text(mut out, name)
+    out
+}
+
+priv fn push_field(mut out: std.bytes.Bytes, key: str, text: str) {
+    out.push_str(",\"$key\":")
+    blmcp.json.push_text(mut out, text)
+}
+
+priv fn push_list(mut out: std.bytes.Bytes, key: str, list: Vec<str>) {
+    out.push_str(",\"$key\":[")
+    for i in 0..list.len() {
+        if i > 0 { out.push_byte(',') }
+        blmcp.json.push_text(mut out, list[i])
+    }
+    out.push_byte(']')
+}
+
+priv fn push_examples(mut out: std.bytes.Bytes, list: Vec<Example>) {
+    out.push_str(",\"examples\":[")
+    for i in 0..list.len() {
+        out.push_str(if i > 0 { ",{\"path\":" } else { "{\"path\":" })
+        blmcp.json.push_text(mut out, list[i].name)
+        push_field(mut out, "content", list[i].text)
+        out.push_byte('}')
+    }
+    out.push_byte(']')
+}
+
+priv fn finish(mut out: std.bytes.Bytes) -> str {
+    out.push_byte('}')
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn namespace_answer(name: str, list: Vec<str>) -> str {
+    let out = start("namespace", true, name)
+    push_list(mut out, "submodules", list)
+    finish(mut out)
+}
+
+/// Answers with the JSON of the result.
+pub fn look_up(data: str, name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let root = blmcp.docs.join(data, "api")
+    let f = open_folder(root)?
+    if name == "*" { return namespace_answer(name, modules(f)) }
+    if name.ends_with(".*") { return namespace_answer(name, children(f, blmcp.chars.own(name[..name.len() - 2]))) }
+
+    if inside(root, "$name.rst") is .Some(path) {
+        let text = blmcp.docs.read(path)?
+        let out = start("exact", true, name)
+        let size = text.char_count()
+        if size > MAX_CHARS {
+            let names = blmcp.rst.definitions(blmcp.rst.parse(path, text))
+            let about = "File too large to inline (${size / 1024} KB, threshold ${MAX_CHARS / 1024} KB); definitions listed below. Query individual members as `$name.<name>`:\n\n"
+            if names.len() == 0 { about.push("(no top-level definitions found)") }
+            for i in 0..names.len() { about.push(if i > 0 { "\n- ${names[i]}" } else { "- ${names[i]}" }) }
+            push_field(mut out, "content", about)
+            push_examples(mut out, [])
+        } else {
+            push_field(mut out, "content", text)
+            push_examples(mut out, examples(text, root))
+        }
+        return finish(mut out)
+    }
+
+    let below = children(f, name)
+    if below.len() > 0 { return namespace_answer(name, below) }
+
+    // `bpy.props.IntProperty` is in `bpy.props.rst`. The longest name with a file decides.
+    let parts = name.split(".")
+    for k in 1..parts.len() {
+        let n = parts.len() - k
+        let parent = std.text.join(parts.view_of()[..n].to_vec(), ".")
+        if inside(root, "$parent.rst") is .Some(path) {
+            let nodes = blmcp.rst.parse(path, blmcp.docs.read(path)?)
+            if blmcp.rst.find_definition(nodes, parts.view_of()[n..]) is .Some(text) && text.len() > 0 {
+                let out = start("definition", true, name)
+                push_field(mut out, "content", text)
+                push_examples(mut out, examples(text, root))
+                return finish(mut out)
+            }
+            let out = start("partial", false, name)
+            push_field(mut out, "parent", parent)
+            push_list(mut out, "available", blmcp.rst.definitions(nodes))
+            push_list(mut out, "submodules", near(children(f, parent), std.text.join(parts.view_of()[n..].to_vec(), ".")))
+            return finish(mut out)
+        }
+    }
+
+    let others = containing(f, name)
+    if others.len() > 0 {
+        let out = start("suggestions", false, name)
+        push_list(mut out, "suggestions", others)
+        return finish(mut out)
+    }
+    let out = start("missing", false, name)
+    finish(mut out)
+}
+
+test "near misses are ranked like difflib does" {
+    assert near(["bpy.types.Scene", "bpy.types.SceneObjects", "bpy.types.Screen", "bpy.types.ID"], "Scne") == ["bpy.types.Scene", "bpy.types.Screen", "bpy.types.SceneObjects"]
+    assert pick_lines("a\nb\nc\nd", "1, 3-, x, 2-2") == "a\nc\ndb\n"
+}
