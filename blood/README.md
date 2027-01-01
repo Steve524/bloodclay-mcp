@@ -1,17 +1,17 @@
 # Blender MCP in Blood
 
 This folder holds the MCP server of this repository, written in Blood. It does the same as the Python server in
-`mcp/blmcp/`, but starts in 7 ms instead of 0.9 s and doesn't need Python.
+`mcp/blmcp/`, but starts in 7 ms instead of about 1 s and doesn't need Python.
 
 Only the server is ported. The add-on and the `*_toolcode.py` files run inside Blender with `bpy`, so they stay Python.
 The server reads `*_toolcode.py`, the docs and `prompts.yml` from upstream's folder while it runs.
 
 | | Python | Blood |
 |---|---|---|
-| Start to first answer | 938 ms | 7 ms |
-| First docs search, API / manual | 1,108 / 1,353 ms | 175 / 210 ms |
-| The same search again | 682 / 509 ms | 3 / 2 ms |
-| Look up `bpy.ops.object` | 347 ms | 6 ms |
+| Start to first answer | about 1,000 ms | 7 ms |
+| First docs search, API / manual | 1,100 / 1,300 ms | 210 / 220 ms |
+| The same search again | 670 / 480 ms | 5 / 2 ms |
+| Look up `bpy.ops.object` | 340 ms | 6 ms |
 | Small tool call to Blender, on average | 15 ms | 9 ms |
 | Size with everything it needs | 84 MB | 30 MB |
 
